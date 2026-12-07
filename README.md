@@ -69,7 +69,7 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-The Python source and its tests are retained as a migration reference. Run `uv run --locked --extra dev pytest -q` to verify that baseline and `uv run --locked --extra dev python rust/verify_parity.py` to compare supported offline commands after building `target/debug/twitter`.
+Cargo tests cover the executable, exported JSON compatibility, response fixtures, and loopback HTTP requests. The pre-cleanup differential results are recorded in [the migration notes](PORTING.md).
 
 ## 中文
 

@@ -30,7 +30,8 @@ fn exports_legacy_tweets_and_can_read_them_back() {
         {"id":"19", "text":"你好 👋", "author":{"screenName":"fixture"}, "metrics":{"likes":15}},
         {"id":"10", "text":"older", "author":{"screenName":"fixture"}, "metrics":{"likes":2}}
     ]);
-    fs::write(root.join("input.json"), input.to_string()).unwrap();
+    let legacy_export = json!({"ok":true,"schema_version":"1","data":input});
+    fs::write(root.join("input.json"), legacy_export.to_string()).unwrap();
     fs::write(root.join("config.yaml"), "filter: {mode: top, topN: 1}\n").unwrap();
     let result = twitter(root)
         .args([
@@ -57,8 +58,17 @@ fn exports_legacy_tweets_and_can_read_them_back() {
     assert_eq!(file.as_array().unwrap().len(), 1);
     assert_eq!(file[0]["id"], "19");
 
+    let cache_path = root.join(".twitter-cli/last_results.json");
+    let cached = fs::read(&cache_path).unwrap();
     let result = twitter(root)
-        .args(["--compact", "feed", "--input", "ranked.json"])
+        .args([
+            "--compact",
+            "feed",
+            "--input",
+            "ranked.json",
+            "--json",
+            "--yaml",
+        ])
         .output()
         .unwrap();
     let compact: Value = serde_json::from_slice(&result.stdout).unwrap();
@@ -66,7 +76,88 @@ fn exports_legacy_tweets_and_can_read_them_back() {
         compact,
         json!([{"id":"19", "author":"@fixture", "text":"你好 👋", "likes":15, "rts":0, "time":""}])
     );
-    assert!(root.join(".twitter-cli/last_results.json").exists());
+    assert_eq!(fs::read(cache_path).unwrap(), cached);
+}
+
+#[test]
+fn piped_feed_selects_the_expected_format_and_keeps_string_types() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("input.json"),
+        r#"[{"id":"19","text":"yes","createdAt":"Sun Mar 08 12:00:00 +0000 2026"}]"#,
+    )
+    .unwrap();
+    for (env, flag, yaml) in [
+        ("auto", None, true),
+        ("json", None, false),
+        ("json", Some("--yaml"), true),
+        ("yaml", Some("--json"), false),
+    ] {
+        let mut command = twitter(root);
+        command
+            .env("OUTPUT", env)
+            .args(["feed", "--input", "input.json"]);
+        if let Some(flag) = flag {
+            command.arg(flag);
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "OUTPUT={env}, flag={flag:?}");
+        let raw = String::from_utf8(result.stdout).unwrap();
+        let data: Value = if yaml {
+            assert!(serde_json::from_str::<Value>(&raw).is_err(), "{raw}");
+            serde_saphyr::from_str(&raw).unwrap()
+        } else {
+            serde_json::from_str(&raw).unwrap()
+        };
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["data"][0]["id"], "19");
+        assert_eq!(data["data"][0]["text"], "yes");
+        assert_eq!(data["data"][0]["createdAtISO"], "2026-03-08T12:00:00+00:00");
+    }
+}
+
+#[test]
+fn distinguishes_input_failures_from_invalid_cli_options() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("broken.json"), "[invalid]").unwrap();
+    for (file, message) in [
+        ("missing.json", "Input file not found:"),
+        ("broken.json", "Invalid tweet JSON file"),
+    ] {
+        let result = twitter(root)
+            .args(["feed", "--input", file, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{file}");
+        let payload: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(payload["error"]["code"], "api_error");
+        assert!(
+            payload["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(message)
+        );
+    }
+    for (args, message) in [
+        (
+            ["feed", "--input", "broken.json", "--json", "--yaml"],
+            "Use only one of --json or --yaml",
+        ),
+        (
+            ["post", "hello", "--image", "broken.json", "--json"],
+            "Unsupported image format",
+        ),
+    ] {
+        let result = twitter(root).args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
