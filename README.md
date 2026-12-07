@@ -87,6 +87,10 @@ cargo build --locked --release
 
 Cargo tests cover the executable, exported JSON compatibility, response fixtures, and loopback HTTP requests. The pre-cleanup differential results are recorded in [the migration notes](PORTING.md).
 
+### Release
+
+Set an unpublished version in `Cargo.toml`, update `Cargo.lock` with `cargo update -p tweetctl`, and commit the release changes. Sign in to crates.io with `cargo login` if needed, then run `just publish` from the repository root. The recipe runs formatting checks, Clippy, and tests before Cargo builds and uploads the package.
+
 ## 中文
 
 `cargo install --locked --path .` 安装原生 Rust 命令 `tweetctl`。联网命令默认使用 X OAuth 2.0 用户令牌 `TWITTER_API_TOKEN`。用 `tweetctl status --json` 核对实际账户，用 `tweetctl doctor --json` 查看本地配置和凭据是否已设置。
