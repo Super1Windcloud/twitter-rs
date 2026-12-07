@@ -12,7 +12,7 @@ use crate::{
     local::{cache_directory, write_owner_only},
 };
 
-use super::Credentials;
+use super::{Credentials, web_bearer_value};
 
 const SESSION_FILE: &str = "web-session.json";
 
@@ -57,9 +57,11 @@ impl Credentials {
             ))
         };
         let session: SavedSession = serde_json::from_slice(&contents).map_err(|_| invalid())?;
-        Self::from_browser(&session.cookie, &session.bearer)
-            .map(Some)
-            .map_err(|_| invalid())
+        let credentials =
+            Self::from_explicit(&session.cookie, "", "", web_bearer_value(&session.bearer))
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+        Ok(Some(credentials))
     }
 
     pub(crate) fn save_at(&self, path: &Path) -> Result<()> {

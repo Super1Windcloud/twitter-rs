@@ -93,8 +93,7 @@ fn handle(
     match request.method() {
         Method::Get => respond(request, 200, PAGE.replace("<!--error-->", "")),
         Method::Post if header(&request, "Origin") == Some(origin) => {
-            let invalid =
-                "<p role=\"alert\">Check the cookie and bearer token, then submit again.</p>";
+            let invalid = "<p role=\"alert\">Check the three values. Paste only the values of auth_token and ct0, and the token after Bearer.</p>";
             if let Some(credentials) = read_form(&mut request) {
                 if credentials.save_at(session_file).is_err() {
                     let message = "<p role=\"alert\">Could not save the X session. Check that ~/.twitter-cli is writable and submit again.</p>";
@@ -125,7 +124,8 @@ fn header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
 
 #[derive(Deserialize)]
 struct Form {
-    cookie: String,
+    auth_token: String,
+    ct0: String,
     bearer: String,
 }
 
@@ -139,7 +139,7 @@ fn read_form(request: &mut Request) -> Option<Credentials> {
     let mut body = vec![0; length];
     request.as_reader().read_exact(&mut body).ok()?;
     let form: Form = serde_urlencoded::from_bytes(&body).ok()?;
-    Credentials::from_browser(&form.cookie, &form.bearer).ok()
+    Credentials::from_browser(&form.auth_token, &form.ct0, &form.bearer).ok()
 }
 
 fn respond(request: Request, status: u16, body: String) {
@@ -181,14 +181,15 @@ mod tests {
         let page = client.get(url.clone()).send().unwrap();
         assert_eq!(page.status(), 200);
         assert_eq!(page.headers()["cache-control"], "no-store");
-        assert!(page.text().unwrap().contains("Connect to tweetctl"));
+        let page = page.text().unwrap();
+        for name in ["auth_token", "ct0", "bearer"] {
+            assert!(page.contains(&format!("name=\"{name}\"")));
+        }
 
         let form = [
-            (
-                "cookie",
-                "auth_token=fixture-auth; ct0=fixture-csrf; other=discard",
-            ),
-            ("bearer", "Bearer fixture-bearer"),
+            ("auth_token", "fixture-auth"),
+            ("ct0", "fixture-csrf"),
+            ("bearer", "fixture-bearer"),
         ];
         for (host, source, status) in [
             ("127.0.0.1:1", origin.as_str(), 404),
@@ -207,18 +208,21 @@ mod tests {
                 Err(TryRecvError::Empty)
             ));
         }
-        let invalid = client
-            .post(url.clone())
-            .header("Origin", &origin)
-            .form(&[
-                ("cookie", "auth_token=fixture-auth"),
-                ("bearer", "fixture-bearer"),
-            ])
-            .send()
-            .unwrap();
-        assert_eq!(invalid.status(), 400);
-        assert!(!invalid.text().unwrap().contains("fixture-auth"));
-        assert!(!session_file.exists());
+        for (auth_token, ct0) in [
+            ("fixture-auth", ""),
+            ("auth_token=fixture-auth", "fixture-csrf"),
+            ("fixture-auth", "ct0=fixture-csrf"),
+        ] {
+            let invalid = client
+                .post(url.clone())
+                .header("Origin", &origin)
+                .form(&[("auth_token", auth_token), ("ct0", ct0), form[2]])
+                .send()
+                .unwrap();
+            assert_eq!(invalid.status(), 400);
+            assert!(!invalid.text().unwrap().contains("fixture-"));
+            assert!(!session_file.exists());
+        }
 
         std::fs::create_dir_all(&session_file).unwrap();
         let blocked = client

@@ -143,14 +143,12 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
-    pub(crate) fn from_browser(cookie: &str, bearer: &str) -> Result<Self> {
-        let bearer = bearer.trim();
-        let bearer = match bearer.split_once(' ') {
-            Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token,
-            _ => bearer,
-        };
-        Self::from_explicit(cookie, "", "", bearer)?
-            .ok_or_else(|| Error::input("Enter an X session cookie and web bearer token."))
+    pub(crate) fn from_browser(auth_token: &str, ct0: &str, bearer: &str) -> Result<Self> {
+        if unquote(auth_token).starts_with("auth_token=") || unquote(ct0).starts_with("ct0=") {
+            return Err(Error::input("Enter the cookie values only."));
+        }
+        Self::from_explicit("", auth_token, ct0, web_bearer_value(bearer))?
+            .ok_or_else(|| Error::input("Enter auth_token, ct0, and the web bearer token."))
     }
 
     fn from_env() -> Result<Option<Self>> {
@@ -216,6 +214,14 @@ impl Credentials {
             cookie: sensitive_header(&format!("auth_token={auth}; ct0={csrf}"))?,
             csrf: sensitive_header(csrf)?,
         }))
+    }
+}
+
+fn web_bearer_value(bearer: &str) -> &str {
+    let bearer = bearer.trim();
+    match bearer.split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token.trim(),
+        _ => bearer,
     }
 }
 
