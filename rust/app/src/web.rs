@@ -1,0 +1,804 @@
+//! Read-only compatibility for personalized web timelines and Explore News.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    env, fs,
+    path::PathBuf,
+    sync::LazyLock,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use regex::Regex;
+use reqwest::{
+    Url,
+    blocking::Client,
+    header::{AUTHORIZATION, COOKIE, HeaderValue, RETRY_AFTER},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    client::http_client,
+    error::{Error, Result},
+    local::{RateLimit, cache_directory, write_owner_only},
+    parser::{array, parse_timeline},
+};
+
+const GRAPHQL_URL: &str = "https://x.com/i/api/graphql/";
+const PUBLIC_METADATA_URL: &str = "https://raw.githubusercontent.com/fa0311/twitter-openapi/refs/heads/main/src/config/placeholder.json";
+const CACHE_FILE: &str = "query_ids_cache.json";
+const CACHE_TTL: f64 = 86_400.0;
+const MAX_COUNT: usize = 10_000;
+const FALLBACK_COUNT: usize = 4;
+const FEATURES: &[&str] = &[
+    "responsive_web_graphql_exclude_directive_enabled",
+    "creator_subscriptions_tweet_preview_api_enabled",
+    "responsive_web_graphql_timeline_navigation_enabled",
+    "c9s_tweet_anatomy_moderator_badge_enabled",
+    "tweetypie_unmention_optimization_enabled",
+    "responsive_web_edit_tweet_api_enabled",
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled",
+    "view_counts_everywhere_api_enabled",
+    "longform_notetweets_consumption_enabled",
+    "responsive_web_twitter_article_tweet_consumption_enabled",
+    "longform_notetweets_rich_text_read_enabled",
+    "longform_notetweets_inline_media_enabled",
+    "rweb_video_timestamps_enabled",
+    "responsive_web_media_download_video_enabled",
+    "freedom_of_speech_not_reach_fetch_enabled",
+    "standardized_nudges_misinfo",
+];
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Home,
+    Following,
+    Explore,
+    ExploreTimeline,
+}
+
+impl Operation {
+    fn route(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Home => ("HomeTimeline", "KmJCeZ__ef1fNos7tKN_fg"),
+            Self::Following => ("HomeLatestTimeline", "IVA5BUbeYPTrpYekQH7jiA"),
+            Self::Explore => ("ExplorePage", "CVExg1KY6Ec9BioRBbI8Jg"),
+            Self::ExploreTimeline => ("GenericTimelineById", "UToImY30uYcerTaw8gu21w"),
+        }
+    }
+}
+
+struct Credentials {
+    authorization: HeaderValue,
+    cookie: HeaderValue,
+    csrf: HeaderValue,
+}
+
+impl Credentials {
+    fn from_explicit(cookie: &str, auth: &str, csrf: &str, bearer: &str) -> Result<Option<Self>> {
+        if [cookie, auth, csrf, bearer]
+            .iter()
+            .all(|value| value.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        if cookie.contains(['\r', '\n']) {
+            return Err(Error::input("Invalid TWITTER_COOKIE_STRING"));
+        }
+        let cookie = cookie.trim();
+        let cookie = match cookie.split_once(':') {
+            Some((header, value)) if header.eq_ignore_ascii_case("cookie") => value,
+            _ => cookie,
+        };
+        let cookie_value = |name: &str| {
+            cookie
+                .split(';')
+                .filter_map(|part| part.split_once('='))
+                .filter(|(key, _)| key.trim() == name)
+                .map(|(_, value)| unquote(value))
+                .rfind(|value| !value.is_empty())
+                .unwrap_or_default()
+        };
+        let auth = unquote(auth);
+        let auth = if auth.is_empty() {
+            cookie_value("auth_token")
+        } else {
+            auth
+        };
+        let csrf = unquote(csrf);
+        let csrf = if csrf.is_empty() {
+            cookie_value("ct0")
+        } else {
+            csrf
+        };
+        let bearer = bearer.trim();
+        if auth.is_empty() || csrf.is_empty() || bearer.is_empty() {
+            return Err(Error::new(
+                "not_authenticated",
+                "Web reads require TWITTER_WEB_BEARER_TOKEN and either TWITTER_COOKIE_STRING with auth_token and ct0 or TWITTER_AUTH_TOKEN with TWITTER_CT0.",
+            ));
+        }
+        if !valid_cookie_value(auth) || !valid_cookie_value(csrf) {
+            return Err(Error::input("Invalid X web session cookie"));
+        }
+        if bearer.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err(Error::input("Invalid TWITTER_WEB_BEARER_TOKEN"));
+        }
+        Ok(Some(Self {
+            authorization: sensitive_header(&format!("Bearer {bearer}"))?,
+            cookie: sensitive_header(&format!("auth_token={auth}; ct0={csrf}"))?,
+            csrf: sensitive_header(csrf)?,
+        }))
+    }
+}
+
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+fn valid_cookie_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b',' | b';' | b'\\'))
+}
+
+fn sensitive_header(value: &str) -> Result<HeaderValue> {
+    let mut header =
+        HeaderValue::from_str(value).map_err(|_| Error::input("Invalid X web credentials"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub(crate) struct Web<'a> {
+    http: Client,
+    credentials: Credentials,
+    rate: &'a RateLimit,
+}
+
+impl<'a> Web<'a> {
+    pub(crate) fn from_env(rate: &'a RateLimit) -> Result<Option<Self>> {
+        let credentials = Credentials::from_explicit(
+            &env::var("TWITTER_COOKIE_STRING").unwrap_or_default(),
+            &env::var("TWITTER_AUTH_TOKEN").unwrap_or_default(),
+            &env::var("TWITTER_CT0").unwrap_or_default(),
+            &env::var("TWITTER_WEB_BEARER_TOKEN").unwrap_or_default(),
+        )?;
+        credentials
+            .map(|credentials| {
+                Ok(Self {
+                    http: http_client()?,
+                    credentials,
+                    rate,
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn feed(
+        &self,
+        following: bool,
+        count: usize,
+        include_promoted: bool,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let operation = if following {
+            Operation::Following
+        } else {
+            Operation::Home
+        };
+        feed_pages(self.rate, count, include_promoted, cursor, |variables| {
+            self.graphql(operation, variables)
+        })
+    }
+
+    pub(crate) fn news(&self, count: usize) -> Result<Vec<Value>> {
+        let count = count.min(self.rate.max_count).min(MAX_COUNT);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let response = self.graphql(
+            Operation::Explore,
+            &json!({"cursor": "", "context": "news"}),
+        )?;
+        let timeline_id = array(&response["data"]["explore_page"]["body"]["timelines"])
+            .iter()
+            .find(|tab| tab["id"] == "news")
+            .and_then(|tab| tab["timeline"]["id"].as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::api("Explore News timeline was not found"))?;
+        let response = self.graphql(
+            Operation::ExploreTimeline,
+            &json!({
+                "timelineId": timeline_id,
+                "count": (count + 5).min(40),
+                "withQuickPromoteEligibilityTweetFields": true,
+            }),
+        )?;
+        let instructions = &response["data"]["timeline"]["timeline"]["instructions"];
+        Ok(news_stories(instructions, count))
+    }
+
+    fn graphql(&self, operation: Operation, variables: &Value) -> Result<Value> {
+        let (name, fallback) = operation.route();
+        if let Ok(query_id) = env::var(format!("TWITTER_QID_{name}")) {
+            let query_id = query_id.trim();
+            if !query_id.is_empty() {
+                if !valid_query_id(query_id) {
+                    return Err(Error::input(format!("Invalid TWITTER_QID_{name}")));
+                }
+                return self.get(name, query_id, variables);
+            }
+        }
+
+        let cached = cache_path()
+            .and_then(|path| read_cache(&path).ok())
+            .filter(|cache| cache.age() <= CACHE_TTL);
+        let query_id = cached
+            .as_ref()
+            .and_then(|cache| cache.query_ids.get(name))
+            .map(String::as_str)
+            .filter(|value| valid_query_id(value))
+            .unwrap_or(fallback);
+        match self.get(name, query_id, variables) {
+            Err(error) if is_stale_query(&error) => {
+                if let Ok(ids) = fetch_query_ids(&self.http)
+                    && let Some(next) = ids.get(name).filter(|next| *next != query_id)
+                {
+                    let result = self.get(name, next, variables);
+                    if result.is_ok() {
+                        let _ = save_cache(ids);
+                    }
+                    return result;
+                }
+                if query_id != fallback {
+                    return self.get(name, fallback, variables);
+                }
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    fn get(&self, operation: &str, query_id: &str, variables: &Value) -> Result<Value> {
+        let features: Value = FEATURES
+            .iter()
+            .map(|&name| (name.to_owned(), Value::Bool(true)))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let query = [
+            ("variables", variables.to_string()),
+            ("features", features.to_string()),
+        ];
+        let url = format!("{GRAPHQL_URL}{query_id}/{operation}");
+        let mut attempts = 0;
+        loop {
+            // Attach credentials only to this fixed X origin. The shared client disables redirects.
+            let response = self
+                .http
+                .get(&url)
+                .query(&query)
+                .header(AUTHORIZATION, self.credentials.authorization.clone())
+                .header(COOKIE, self.credentials.cookie.clone())
+                .header("x-csrf-token", self.credentials.csrf.clone())
+                .header("x-twitter-auth-type", "OAuth2Session")
+                .send()
+                .map_err(|_| Error::new("network_error", "X web API request failed"))?;
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let value: Value = if status.is_success() || status.as_u16() == 400 {
+                match response.json() {
+                    Ok(value) => value,
+                    Err(_) if !status.is_success() => return Err(Error::http(status.as_u16())),
+                    Err(_) => return Err(Error::api("X web API returned invalid JSON")),
+                }
+            } else {
+                Value::Null
+            };
+            let graphql_error = &value["errors"][0];
+            if status.as_u16() == 429 || graphql_error["code"].as_u64() == Some(88) {
+                let delay = retry_after.map_or_else(
+                    || self.rate.retry_base_delay * 2_f64.powi(attempts),
+                    |seconds| seconds as f64,
+                );
+                if attempts as usize >= self.rate.max_retries.min(8) || delay > 300.0 {
+                    return Err(Error::http(429));
+                }
+                thread::sleep(Duration::from_secs_f64(delay.max(0.0)));
+                attempts += 1;
+                continue;
+            }
+            if (status.is_success() || status.as_u16() == 400) && stale_payload(graphql_error) {
+                return Err(Error::new(
+                    "query_id_error",
+                    "X did not recognize the GraphQL query ID",
+                ));
+            }
+            if !status.is_success() {
+                return Err(Error::http(status.as_u16()));
+            }
+            if !graphql_error.is_null() || !value.is_object() {
+                return Err(Error::api("X web API returned a GraphQL error"));
+            }
+            return Ok(value);
+        }
+    }
+}
+
+fn feed_pages(
+    rate: &RateLimit,
+    count: usize,
+    include_promoted: bool,
+    cursor: Option<&str>,
+    mut fetch: impl FnMut(&Value) -> Result<Value>,
+) -> Result<(Vec<Value>, Option<String>)> {
+    let count = count.min(rate.max_count).min(MAX_COUNT);
+    if count == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let mut tweets = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_cursors = HashSet::new();
+    let mut cursor = cursor
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_owned);
+    for attempt in 0..count.div_ceil(20) + 2 {
+        if let Some(cursor) = &cursor {
+            seen_cursors.insert(cursor.clone());
+        }
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs_f64(
+                rate.request_delay.clamp(0.0, 300.0),
+            ));
+        }
+        let mut variables = json!({
+            "count": (count - tweets.len() + 5).min(40),
+            "includePromotedContent": include_promoted,
+            "latestControlAvailable": true,
+            "requestContext": "launch",
+        });
+        if let Some(cursor) = cursor {
+            variables["cursor"] = json!(cursor);
+        }
+        let (page, next_cursor) = parse_timeline(&fetch(&variables)?, include_promoted);
+        for tweet in page {
+            if let Some(id) = tweet["id"].as_str().filter(|id| !id.is_empty())
+                && seen_ids.insert(id.to_owned())
+            {
+                tweets.push(tweet);
+            }
+        }
+        cursor = next_cursor.filter(|next| !seen_cursors.contains(next));
+        if tweets.len() >= count || cursor.is_none() {
+            break;
+        }
+    }
+    tweets.truncate(count);
+    Ok((tweets, cursor))
+}
+
+fn is_stale_query(error: &Error) -> bool {
+    matches!(error.status, Some(404 | 422)) || error.code == "query_id_error"
+}
+
+fn stale_payload(error: &Value) -> bool {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        "query: unspecified",
+        "persistedquerynotfound",
+        "persisted query not found",
+        "query not found",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
+}
+
+#[derive(Deserialize, Serialize)]
+struct QueryCache {
+    created_at: f64,
+    query_ids: BTreeMap<String, String>,
+}
+
+impl QueryCache {
+    fn age(&self) -> f64 {
+        now() - self.created_at
+    }
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+fn cache_path() -> Option<PathBuf> {
+    cache_directory().map(|path| path.join(CACHE_FILE))
+}
+
+fn read_cache(path: &std::path::Path) -> std::io::Result<QueryCache> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn save_cache(query_ids: BTreeMap<String, String>) -> std::io::Result<()> {
+    let path = cache_path().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "Home directory unavailable")
+    })?;
+    let payload = QueryCache {
+        created_at: now(),
+        query_ids,
+    };
+    write_owner_only(&path, &serde_json::to_vec_pretty(&payload)?)
+}
+
+fn valid_query_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn fetch_query_ids(http: &Client) -> Result<BTreeMap<String, String>> {
+    // Public metadata is fetched without session headers or bearer credentials.
+    let response = http
+        .get(PUBLIC_METADATA_URL)
+        .send()
+        .map_err(|_| Error::new("network_error", "Could not fetch public GraphQL metadata"))?;
+    if !response.status().is_success() {
+        return Err(Error::http(response.status().as_u16()));
+    }
+    let metadata: Value = response
+        .json()
+        .map_err(|_| Error::api("Invalid public GraphQL metadata"))?;
+    let items = metadata
+        .as_object()
+        .ok_or_else(|| Error::api("Invalid public GraphQL metadata"))?;
+    Ok(items
+        .iter()
+        .filter_map(|(name, details)| {
+            let id = details["queryId"]
+                .as_str()
+                .filter(|value| valid_query_id(value))?;
+            valid_query_id(name).then(|| (name.clone(), id.to_owned()))
+        })
+        .collect())
+}
+
+pub(crate) fn query_diagnostics(refresh: bool) -> Value {
+    let (status, message) = if refresh {
+        match http_client().and_then(|http| fetch_query_ids(&http)) {
+            Ok(ids) if ids.is_empty() => (
+                "warning",
+                "Public GraphQL metadata contained no query IDs".to_owned(),
+            ),
+            Ok(ids) => {
+                let count = ids.len();
+                if save_cache(ids).is_ok() {
+                    (
+                        "pass",
+                        format!(
+                            "Refreshed {count} live query IDs (fallback baseline: {FALLBACK_COUNT})"
+                        ),
+                    )
+                } else {
+                    (
+                        "warning",
+                        format!("Fetched {count} live query IDs but could not save the cache"),
+                    )
+                }
+            }
+            Err(error) => ("warning", error.message),
+        }
+    } else {
+        match cache_path().as_deref().map(read_cache) {
+            Some(Ok(cache)) => {
+                let age = cache.age();
+                let count = cache.query_ids.len();
+                let (status, freshness) = if age <= CACHE_TTL {
+                    ("pass", "fresh")
+                } else {
+                    ("warning", "expired")
+                };
+                (
+                    status,
+                    format!(
+                        "Fallback baseline={FALLBACK_COUNT}, disk cache={count} ({freshness}, age={}s)",
+                        age as i64
+                    ),
+                )
+            }
+            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
+                ("warning", "Query ID cache unreadable".to_owned())
+            }
+            _ => (
+                "pass",
+                format!("Fallback baseline={FALLBACK_COUNT}, disk cache=0"),
+            ),
+        }
+    };
+    json!({"category": "query_ids", "status": status, "message": message})
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().map_or("", str::trim)
+}
+
+fn first_text<'a>(values: impl IntoIterator<Item = &'a Value>) -> &'a str {
+    values
+        .into_iter()
+        .map(text)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+fn post_count(context: &str) -> Option<u64> {
+    static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)([0-9,.]+)\s*([KMB])?\s+(?:posts?|tweets?)")
+            .expect("valid post count pattern")
+    });
+    let captures = COUNT.captures(context)?;
+    let number = captures
+        .get(1)?
+        .as_str()
+        .replace(',', "")
+        .parse::<f64>()
+        .ok()?;
+    let magnitude = match captures
+        .get(2)
+        .map(|m| m.as_str().to_ascii_uppercase())
+        .as_deref()
+    {
+        Some("K") => 1_000.0,
+        Some("M") => 1_000_000.0,
+        Some("B") => 1_000_000_000.0,
+        _ => 1.0,
+    };
+    let count = (number * magnitude).round_ties_even();
+    (count.is_finite() && count < u64::MAX as f64).then_some(count as u64)
+}
+
+fn trend_id(value: &str) -> Option<&str> {
+    static TREND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:twitter://trending/|/i/trending/)([0-9]+)").expect("valid trend ID pattern")
+    });
+    TREND
+        .captures(value)?
+        .get(1)
+        .map(|pattern| pattern.as_str())
+}
+
+fn query_param(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(key, value)| key == name && !value.is_empty())
+        .map(|(_, value)| value.into_owned())
+}
+
+fn quote_url(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut escaped = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            escaped.push(char::from(byte));
+        } else {
+            escaped.push('%');
+            escaped.push(char::from(HEX[usize::from(byte >> 4)]));
+            escaped.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    escaped
+}
+
+fn rendered_url(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with("twitter://trending/") {
+        let url = Url::parse(raw).ok()?;
+        let id = trend_id(raw)
+            .or_else(|| url.path().rsplit('/').next())
+            .unwrap_or_default();
+        return Some(format!("https://x.com/i/trending/{}", quote_url(id)));
+    }
+    if raw.starts_with("twitter://search/") || raw.starts_with("twitter://search?") {
+        let url = Url::parse(raw).ok()?;
+        return Some(query_param(&url, "query").map_or_else(
+            || "https://x.com/explore".to_owned(),
+            |query| format!("https://x.com/search?q={}", quote_url(&query)),
+        ));
+    }
+    Some(raw.to_owned())
+}
+
+fn normalize_story(raw: &Value, rank: usize) -> Option<Value> {
+    let title = first_text([
+        &raw["name"],
+        &raw["title"],
+        &raw["headline"],
+        &raw["display_text"],
+        &raw["text"],
+        &raw["content"]["title"],
+    ]);
+    if title.is_empty() {
+        return None;
+    }
+    let metadata = &raw["trend_metadata"];
+    let raw_url = [&metadata["url"], &raw["trend_url"], &raw["url"]]
+        .into_iter()
+        .find_map(|value| {
+            let url = if value.is_object() {
+                text(&value["url"])
+            } else {
+                text(value)
+            };
+            (!url.is_empty()).then_some(url)
+        })
+        .unwrap_or_default();
+    let category = text(&metadata["domain_context"]);
+    let context = first_text([
+        &raw["social_context"]["text"],
+        &metadata["domain_context"],
+        &raw["context"],
+        &raw["description"],
+    ]);
+    let query = Url::parse(raw_url)
+        .ok()
+        .and_then(|url| query_param(&url, "query").or_else(|| query_param(&url, "q")))
+        .unwrap_or_else(|| title.to_owned());
+    Some(json!({
+        "rank": rank,
+        "title": title,
+        "name": title,
+        "category": category,
+        "context": context,
+        "query": query,
+        "url": rendered_url(raw_url),
+        "post_count": post_count(context),
+        "trend_id": trend_id(raw_url),
+        "is_ai_trend": raw["is_ai_trend"].as_bool().unwrap_or_default(),
+        "type": first_text([&raw["__typename"], &raw["itemType"]]),
+    }))
+}
+
+fn news_stories(instructions: &Value, count: usize) -> Vec<Value> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let cards = array(instructions)
+        .iter()
+        .flat_map(|instruction| array(&instruction["entries"]))
+        .flat_map(|entry| {
+            let content = &entry["content"];
+            std::iter::once(&content["itemContent"]).chain(
+                array(&content["items"])
+                    .iter()
+                    .map(|item| &item["item"]["itemContent"]),
+            )
+        });
+    let mut stories = Vec::new();
+    let mut seen = HashSet::new();
+    for card in cards {
+        let Some(story) = normalize_story(card, stories.len() + 1) else {
+            continue;
+        };
+        if seen.insert((story["title"].to_string(), story["url"].to_string())) {
+            stories.push(story);
+            if stories.len() >= count {
+                break;
+            }
+        }
+    }
+    stories
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Credentials, feed_pages, news_stories, stale_payload, valid_query_id};
+    use crate::local::RateLimit;
+
+    #[test]
+    fn credentials_forward_only_required_cookies_and_mark_secrets_sensitive() {
+        let credentials = Credentials::from_explicit(
+            "Cookie: unrelated=keep-private; auth_token=original; ct0=\"csrf\"",
+            "override",
+            "",
+            "token",
+        )
+        .unwrap()
+        .expect("complete credentials");
+        assert_eq!(
+            credentials.cookie.to_str().unwrap(),
+            "auth_token=override; ct0=csrf"
+        );
+        assert_eq!(credentials.csrf.to_str().unwrap(), "csrf");
+        assert!(credentials.cookie.is_sensitive());
+        assert!(credentials.csrf.is_sensitive());
+        assert!(credentials.authorization.is_sensitive());
+        assert!(
+            Credentials::from_explicit("", "", "", "")
+                .unwrap()
+                .is_none()
+        );
+        assert!(Credentials::from_explicit("", "session", "csrf", "").is_err());
+        assert!(Credentials::from_explicit("", "session; other=leak", "csrf", "key").is_err());
+        assert!(Credentials::from_explicit("auth_token=session\r\n", "", "csrf", "key").is_err());
+    }
+
+    #[test]
+    fn metadata_rejects_unsafe_ids_and_detects_stale_graphql_errors() {
+        assert!(valid_query_id("example_-Ab2"));
+        assert!(!valid_query_id(""));
+        assert!(!valid_query_id("../example?bad=true"));
+        assert!(stale_payload(&json!({"message": "PersistedQueryNotFound"})));
+        assert!(!stale_payload(&json!({"message": "Access denied"})));
+    }
+
+    #[test]
+    fn feed_keeps_advancing_past_empty_pages_and_stops_on_a_repeated_cursor() {
+        let rate = RateLimit {
+            request_delay: 0.0,
+            ..RateLimit::default()
+        };
+        let mut cursors = Vec::new();
+        let (tweets, cursor) = feed_pages(&rate, 15, false, Some("older"), |variables| {
+            cursors.push(variables["cursor"].as_str().map(str::to_owned));
+            assert_eq!(variables["count"], 20);
+            assert_eq!(variables["includePromotedContent"], false);
+            Ok(
+                json!({"data": {"home": {"home_timeline_urt": {"instructions": [
+                    {"entries": [{"content": {"cursorType": "Bottom", "value": "next"}}]}
+                ]}}}}),
+            )
+        })
+        .unwrap();
+        assert!(tweets.is_empty());
+        assert_eq!(cursor, None);
+        assert_eq!(cursors, [Some("older".to_owned()), Some("next".to_owned())]);
+    }
+
+    #[test]
+    fn explore_story_schema_preserves_rank_dedup_count_and_deep_links() {
+        let trend = json!({
+            "__typename": "TimelineTrend", "is_ai_trend": true, "name": "Major AI story",
+            "social_context": {"text": "Trending now · News · 26K posts"},
+            "trend_metadata": {"url": {"url": "twitter://trending/123"}},
+        });
+        let search = json!({"title": "日本 / Rust", "url": "twitter://search?query=%E6%97%A5%E6%9C%AC+%2F+Rust"});
+        let stories = news_stories(
+            &json!([{"entries": [
+                {"content": {"itemContent": trend, "items": [{"item": {"itemContent": trend}}]}},
+                {"content": {"items": [{"item": {"itemContent": search}}]}},
+            ]}]),
+            5,
+        );
+        assert_eq!(stories.len(), 2);
+        assert_eq!(
+            stories[0],
+            json!({
+                "rank": 1, "title": "Major AI story", "name": "Major AI story", "category": "",
+                "context": "Trending now · News · 26K posts", "query": "Major AI story",
+                "url": "https://x.com/i/trending/123", "post_count": 26_000, "trend_id": "123",
+                "is_ai_trend": true, "type": "TimelineTrend",
+            })
+        );
+        assert_eq!(stories[1]["query"], "日本 / Rust");
+        assert_eq!(
+            stories[1]["url"],
+            "https://x.com/search?q=%E6%97%A5%E6%9C%AC%20/%20Rust"
+        );
+        assert_eq!(stories[1]["rank"], 2);
+        assert_eq!(stories[1]["post_count"], Value::Null);
+    }
+}
