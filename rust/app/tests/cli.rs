@@ -7,8 +7,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-fn twitter(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_twitter"));
+fn tweetctl(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tweetctl"));
     command
         .current_dir(home)
         .env("HOME", home)
@@ -33,7 +33,7 @@ fn exports_legacy_tweets_and_can_read_them_back() {
     let legacy_export = json!({"ok":true,"schema_version":"1","data":input});
     fs::write(root.join("input.json"), legacy_export.to_string()).unwrap();
     fs::write(root.join("config.yaml"), "filter: {mode: top, topN: 1}\n").unwrap();
-    let result = twitter(root)
+    let result = tweetctl(root)
         .args([
             "feed",
             "--input",
@@ -60,7 +60,7 @@ fn exports_legacy_tweets_and_can_read_them_back() {
 
     let cache_path = root.join(".twitter-cli/last_results.json");
     let cached = fs::read(&cache_path).unwrap();
-    let result = twitter(root)
+    let result = tweetctl(root)
         .args([
             "--compact",
             "feed",
@@ -94,7 +94,7 @@ fn piped_feed_selects_the_expected_format_and_keeps_string_types() {
         ("json", Some("--yaml"), true),
         ("yaml", Some("--json"), false),
     ] {
-        let mut command = twitter(root);
+        let mut command = tweetctl(root);
         command
             .env("OUTPUT", env)
             .args(["feed", "--input", "input.json"]);
@@ -126,7 +126,7 @@ fn distinguishes_input_failures_from_invalid_cli_options() {
         ("missing.json", "Input file not found:"),
         ("broken.json", "Invalid tweet JSON file"),
     ] {
-        let result = twitter(root)
+        let result = tweetctl(root)
             .args(["feed", "--input", file, "--json"])
             .output()
             .unwrap();
@@ -150,7 +150,7 @@ fn distinguishes_input_failures_from_invalid_cli_options() {
             "Unsupported image format",
         ),
     ] {
-        let result = twitter(root).args(args).output().unwrap();
+        let result = tweetctl(root).args(args).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{args:?}");
         assert!(result.stdout.is_empty(), "{args:?}");
         assert!(
@@ -164,12 +164,12 @@ fn distinguishes_input_failures_from_invalid_cli_options() {
 fn missing_oauth_and_invalid_write_target_have_structured_errors() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let result = twitter(root).args(["status", "--json"]).output().unwrap();
+    let result = tweetctl(root).args(["status", "--json"]).output().unwrap();
     assert_eq!(result.status.code(), Some(1));
     let error: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(error["error"]["code"], "not_authenticated");
 
-    let result = twitter(root)
+    let result = tweetctl(root)
         .args(["like", "bad-id", "--json"])
         .output()
         .unwrap();
@@ -185,7 +185,7 @@ fn missing_oauth_and_invalid_write_target_have_structured_errors() {
 #[test]
 fn delete_confirmation_accepts_decline_without_authentication() {
     let temp = tempfile::tempdir().unwrap();
-    let mut child = twitter(temp.path())
+    let mut child = tweetctl(temp.path())
         .args(["delete", "1234", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -213,7 +213,7 @@ fn human_feed_keeps_fields_on_stderr_and_cleans_control_characters() {
         "score":3.5,
     }]);
     fs::write(dir.path().join("input.json"), input.to_string()).unwrap();
-    let result = twitter(dir.path())
+    let result = tweetctl(dir.path())
         .env("OUTPUT", "rich")
         .args(["feed", "--input", "input.json"])
         .output()
@@ -230,7 +230,7 @@ fn human_feed_keeps_fields_on_stderr_and_cleans_control_characters() {
 #[test]
 fn doctor_recognizes_explicit_web_credentials_without_printing_them() {
     let dir = tempfile::tempdir().unwrap();
-    let result = twitter(dir.path())
+    let result = tweetctl(dir.path())
         .env("TWITTER_AUTH_TOKEN", "fixture-private-session")
         .env("TWITTER_CT0", "fixture-private-csrf")
         .env("TWITTER_WEB_BEARER_TOKEN", "fixture-private-bearer")

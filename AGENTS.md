@@ -1,6 +1,6 @@
-# Agent Developer Guide for twitter-cli
+# Agent Developer Guide for tweetctl
 
-The product is the native Rust `twitter` CLI. The Cargo workspace is at the repository root and the binary crate is in `rust/app`. Preserve the existing command, option, envelope, exported JSON and cache contracts. Coordinate any intentional external behavior change with tests and the migration notes.
+The product is the native Rust `tweetctl` CLI. The package manifest is at the repository root and the application source is in `rust/app/src`. Preserve the existing command, option, envelope, exported JSON and cache contracts. Coordinate any intentional external behavior change with tests and the migration notes.
 
 ## Validation
 

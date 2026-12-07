@@ -71,7 +71,7 @@ fn main() -> ExitCode {
         let source = Config::path().map_or("built-in defaults".to_owned(), |path| {
             path.display().to_string()
         });
-        eprintln!("DEBUG twitter_cli: config loaded from {source}");
+        eprintln!("DEBUG tweetctl: config loaded from {source}");
     }
     let app = App {
         config,
@@ -283,7 +283,7 @@ impl App {
                 let (id, size) = local::resolve_cached_tweet(index);
                 let id = id.ok_or_else(|| {
                     if size == 0 {
-                        Error::usage("No cached results found. Run `twitter feed`, `twitter search`, `twitter bookmarks`, or another list command first.")
+                        Error::usage("No cached results found. Run `tweetctl feed`, `tweetctl search`, `tweetctl bookmarks`, or another list command first.")
                     } else {
                         Error::usage(format!("Index {index} is out of range (cache has {size} tweets)."))
                     }
@@ -630,7 +630,7 @@ impl App {
     fn read_article(&self, args: args::ArticleArgs) -> Result<()> {
         if self.compact {
             return Err(Error::usage(
-                "`twitter article` does not support --compact. Use --markdown or --output.",
+                "`tweetctl article` does not support --compact. Use --markdown or --output.",
             ));
         }
         if args.as_markdown && (args.output.as_json || args.output.as_yaml) {
@@ -925,7 +925,7 @@ mod tests {
     #[test]
     fn oauth_search_sends_engagement_and_media_filters_to_the_provider() {
         let cli = Cli::try_parse_from([
-            "twitter",
+            "tweetctl",
             "search",
             "rust",
             "--type",

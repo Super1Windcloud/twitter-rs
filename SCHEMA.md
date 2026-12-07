@@ -1,6 +1,6 @@
 # Structured Output Schema
 
-`twitter-cli` uses a shared agent-friendly envelope for machine-readable output.
+`tweetctl` uses a shared agent-friendly envelope for machine-readable output.
 
 ## Success
 
@@ -47,7 +47,7 @@ Each tweet object in `data` includes:
 
 ## Article Fields
 
-`twitter article <id> --json` returns the standard tweet object plus:
+`tweetctl article <id> --json` returns the standard tweet object plus:
 
 ```yaml
 data:

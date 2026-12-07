@@ -1,6 +1,6 @@
 # Rust migration
 
-The shipped interface is the standalone `twitter` process. Its compatibility contract covers argv, exit codes, structured data, saved files and the index cache. JSON and YAML are compared as data. Console layout, help and completion script text can differ. Cargo builds, tests, and releases use Rust. The Python implementation and the differential harness used during migration remain in Git at `24bf967`. The response fixtures remain in `tests/fixtures` for Rust parser and web tests.
+The shipped interface is the standalone `tweetctl` process. Its compatibility contract covers argv, exit codes, structured data, saved files and the index cache. JSON and YAML are compared as data. Console layout, help and completion script text can differ. Cargo builds, tests, and releases use Rust. The Python implementation and the differential harness used during migration remain in Git at `24bf967`. The response fixtures remain in `tests/fixtures` for Rust parser and web tests.
 
 | Python implementation | Rust implementation | Verification |
 | --- | --- | --- |

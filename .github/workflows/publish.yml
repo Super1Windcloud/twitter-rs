@@ -18,14 +18,14 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            asset: twitter-linux-x86_64
-            binary: twitter
+            asset: tweetctl-linux-x86_64
+            binary: tweetctl
           - os: macos-14
-            asset: twitter-macos-aarch64
-            binary: twitter
+            asset: tweetctl-macos-aarch64
+            binary: tweetctl
           - os: windows-2022
-            asset: twitter-windows-x86_64.exe
-            binary: twitter.exe
+            asset: tweetctl-windows-x86_64.exe
+            binary: tweetctl.exe
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:

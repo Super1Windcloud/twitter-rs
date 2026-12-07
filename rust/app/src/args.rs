@@ -1,4 +1,4 @@
-//! Command-line options and shell completion for `twitter`.
+//! Command-line options and shell completion for `tweetctl`.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -9,10 +9,10 @@ use clap_complete::{Generator as _, Shell};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "twitter",
-    bin_name = "twitter",
+    name = "tweetctl",
+    bin_name = "tweetctl",
     version,
-    about = "twitter — Twitter/X CLI tool 🐦",
+    about = "tweetctl — Twitter/X CLI tool 🐦",
     disable_help_subcommand = true,
     args_override_self = true
 )]
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn folder_options_inherit_and_override_parent() {
         let cli = Cli::try_parse_from([
-            "twitter",
+            "tweetctl",
             "bookmarks",
             "--json",
             "--filter",
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn search_normalizes_case_and_retains_multiple_filters() {
         let cli = Cli::try_parse_from([
-            "twitter",
+            "tweetctl",
             "search",
             "--from",
             "bbc",
@@ -636,7 +636,7 @@ mod tests {
     #[test]
     fn promoted_flags_use_last_value_and_allow_signed_counts() {
         let cli = Cli::try_parse_from([
-            "twitter",
+            "tweetctl",
             "feed",
             "--include-promoted",
             "--no-include-promoted",
@@ -661,7 +661,7 @@ mod tests {
             &["completion", "powershell"],
         ] {
             assert!(
-                Cli::try_parse_from(["twitter"].into_iter().chain(arguments.iter().copied()))
+                Cli::try_parse_from(["tweetctl"].into_iter().chain(arguments.iter().copied()))
                     .is_err(),
                 "accepted {arguments:?}"
             );
@@ -678,7 +678,7 @@ mod tests {
             let mut script = Vec::new();
             write_completion(shell, &mut script).expect("completion should generate");
             let script = String::from_utf8(script).expect("shell script should be UTF-8");
-            assert!(script.contains("twitter"), "completion shell {shell:?}");
+            assert!(script.contains("tweetctl"), "completion shell {shell:?}");
             assert!(script.contains("bookmarks"), "completion shell {shell:?}");
         }
     }

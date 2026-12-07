@@ -1,3 +1,45 @@
-[workspace]
-members = ["rust/app"]
-resolver = "3"
+[package]
+name = "tweetctl"
+version = "0.9.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Read and manage posts, timelines, and bookmarks on X from your terminal"
+license = "Apache-2.0"
+repository = "https://github.com/Super1Windcloud/twitter-rs"
+readme = "README.md"
+include = [
+    "/LICENSE",
+    "/PORTING.md",
+    "/README.md",
+    "/SCHEMA.md",
+    "/config.yaml",
+    "/rust/app/src",
+    "/rust/app/tests",
+    "/tests/fixtures",
+]
+
+[[bin]]
+name = "tweetctl"
+path = "rust/app/src/main.rs"
+
+[[test]]
+name = "cli"
+path = "rust/app/tests/cli.rs"
+
+[dependencies]
+chrono = "0.4"
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
+fancy-regex = "0.16"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize", "serialize"] }
+serde_yaml_ng = "0.10"
+sha1 = "0.10"
+tempfile = "3"
+unicode-normalization = "0.1"
+
+[lints.rust]
+unsafe_code = "forbid"

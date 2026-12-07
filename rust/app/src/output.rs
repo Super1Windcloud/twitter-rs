@@ -228,7 +228,7 @@ pub(crate) fn table_posts(
         ))?;
     }
     if hint {
-        human_line("Use `twitter show <N>` to view a tweet from this list.")?;
+        human_line("Use `tweetctl show <N>` to view a tweet from this list.")?;
     }
     Ok(())
 }

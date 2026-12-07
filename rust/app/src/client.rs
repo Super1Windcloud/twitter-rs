@@ -51,7 +51,11 @@ pub(crate) fn token() -> Option<HeaderValue> {
 
 pub(crate) fn http_client() -> Result<Client> {
     let mut builder = Client::builder()
-        .user_agent(concat!("twitter-cli/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .redirect(Policy::none())
         .timeout(Duration::from_secs(30))
         .no_proxy();

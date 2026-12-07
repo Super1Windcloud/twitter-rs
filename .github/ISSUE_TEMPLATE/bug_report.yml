@@ -6,7 +6,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: "Run `twitter --version` or `pip show twitter-cli | grep Version`"
+      description: "Run `tweetctl --version`"
       placeholder: "e.g. 0.6.0"
     validations:
       required: true
@@ -38,7 +38,7 @@ body:
     id: access_method
     attributes:
       label: Access Method
-      description: How are you accessing the machine where twitter-cli runs?
+      description: How are you accessing the machine where tweetctl runs?
       options:
         - Local terminal
         - SSH
@@ -64,13 +64,13 @@ body:
     id: reproduce
     attributes:
       label: Steps to reproduce
-      description: "Commands or steps to reproduce the issue. Use `twitter -v <command>` for debug output."
+      description: "Commands or steps to reproduce the issue. Use `tweetctl -v <command>` for debug output."
       render: bash
   - type: textarea
     id: diagnostics
     attributes:
       label: Diagnostics
-      description: "Paste the output of `twitter -v <command>` here. This helps us diagnose cookie and auth issues quickly."
+      description: "Paste the output of `tweetctl -v <command>` here. This helps us diagnose cookie and auth issues quickly."
       render: text
   - type: textarea
     id: logs
