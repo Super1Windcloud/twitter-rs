@@ -32,7 +32,7 @@ pub(crate) fn require_terminal() -> Result<()> {
         Ok(())
     } else {
         Err(Error::usage(
-            "--interactive requires a terminal on stdin and stdout.",
+            "The interactive timeline requires a terminal on stdin and stdout. Use `tweetctl feed` for one-shot output.",
         ))
     }
 }

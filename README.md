@@ -60,7 +60,10 @@ tweetctl doctor
 
 ### Interactive timeline
 
+Run `tweetctl` in a terminal to open the home timeline. Web authentication opens For You, and OAuth opens the reverse-chronological timeline. Use `tweetctl feed` for one-shot output.
+
 ```sh
+tweetctl
 tweetctl feed --type following --interactive
 tweetctl feed --interactive --input exported.json
 ```

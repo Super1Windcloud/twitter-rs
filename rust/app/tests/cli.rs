@@ -253,6 +253,7 @@ fn doctor_recognizes_explicit_web_credentials_without_printing_them() {
 fn interactive_feed_requires_a_terminal_and_accepts_no_structured_output_flag() {
     let dir = tempfile::tempdir().unwrap();
     for (args, message) in [
+        (vec![], "requires a terminal"),
         (vec!["feed", "--interactive"], "requires a terminal"),
         (
             vec!["feed", "--interactive", "--json"],
@@ -271,4 +272,17 @@ fn interactive_feed_requires_a_terminal_and_accepts_no_structured_output_flag() 
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn help_and_version_exit_without_a_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let help = tweetctl(dir.path()).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("interactive home timeline"));
+
+    let version = tweetctl(dir.path()).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("tweetctl "));
 }

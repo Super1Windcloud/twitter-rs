@@ -7,12 +7,15 @@ use clap::builder::{PathBufValueParser, PossibleValuesParser, TypedValueParser a
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum, ValueHint, value_parser};
 use clap_complete::{Generator as _, Shell};
 
+const DEFAULT_FEED_TYPE: &str = "for-you";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "tweetctl",
     bin_name = "tweetctl",
     version,
     about = "tweetctl — Twitter/X CLI tool 🐦",
+    after_help = "Run without a subcommand to open the interactive home timeline.",
     disable_help_subcommand = true,
     args_override_self = true
 )]
@@ -30,7 +33,7 @@ pub(crate) struct Cli {
     pub time_style: Option<String>,
 
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -144,7 +147,7 @@ pub(crate) struct TimelineArgs {
 #[derive(Debug, Args)]
 pub(crate) struct FeedArgs {
     /// Feed type: for-you (algorithmic) or following (chronological).
-    #[arg(short = 't', long = "type", default_value = "for-you", value_parser = ["for-you", "following"])]
+    #[arg(short = 't', long = "type", default_value = DEFAULT_FEED_TYPE, value_parser = ["for-you", "following"])]
     pub feed_type: String,
 
     /// Browse the timeline interactively and load older posts as you scroll.
@@ -173,6 +176,20 @@ pub(crate) struct FeedArgs {
 
     #[command(flatten)]
     pub timeline: TimelineArgs,
+}
+
+impl FeedArgs {
+    pub(crate) fn interactive_home() -> Self {
+        Self {
+            feed_type: DEFAULT_FEED_TYPE.into(),
+            interactive: true,
+            cursor: None,
+            input_file: None,
+            include_promoted: false,
+            _no_include_promoted: false,
+            timeline: TimelineArgs::default(),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -594,7 +611,7 @@ mod tests {
             "--full-text",
         ])
         .expect("bookmark folder arguments should parse");
-        let Command::Bookmarks(bookmarks) = cli.command else {
+        let Some(Command::Bookmarks(bookmarks)) = cli.command else {
             panic!("expected bookmarks command, got {:?}", cli.command);
         };
         let Some(BookmarkCommand::Folders(mut folders)) = bookmarks.section else {
@@ -627,7 +644,7 @@ mod tests {
             "0",
         ])
         .expect("case-insensitive advanced search arguments should parse");
-        let Command::Search(search) = cli.command else {
+        let Some(Command::Search(search)) = cli.command else {
             panic!("expected search command, got {:?}", cli.command);
         };
         assert_eq!(search.query, "");
@@ -648,7 +665,7 @@ mod tests {
             "-1",
         ])
         .expect("feed arguments should parse before dispatch validation");
-        let Command::Feed(feed) = cli.command else {
+        let Some(Command::Feed(feed)) = cli.command else {
             panic!("expected feed command, got {:?}", cli.command);
         };
         assert!(!feed.include_promoted);

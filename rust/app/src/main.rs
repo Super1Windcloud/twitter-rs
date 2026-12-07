@@ -21,7 +21,7 @@ use clap::Parser as _;
 use serde_json::{Value, json};
 
 use crate::{
-    args::{BookmarkCommand, Cli, Command, MediaArgs, OutputArgs, TimelineArgs},
+    args::{BookmarkCommand, Cli, Command, FeedArgs, MediaArgs, OutputArgs, TimelineArgs},
     client::{Action, FollowOutcome, MediaFile, PageRequest, XClient, item_id, numeric_id},
     error::{Error, Result},
     local::{Config, SearchOptions, TimeStyle},
@@ -30,17 +30,20 @@ use crate::{
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Delete(args) = &cli.command
+    let command = cli
+        .command
+        .unwrap_or_else(|| Command::Feed(FeedArgs::interactive_home()));
+    if let Command::Delete(args) = &command
         && let Err(error) = confirm_delete(args.yes)
     {
         eprintln!("{error}");
         return ExitCode::from(1);
     }
-    let flags = output_args(&cli.command);
+    let flags = output_args(&command);
     let format_conflict = flags.as_json && flags.as_yaml;
     let accepts_compact = cli.compact
         && matches!(
-            &cli.command,
+            &command,
             Command::Feed(_)
                 | Command::Favorites(_)
                 | Command::Bookmarks(_)
@@ -81,7 +84,7 @@ fn main() -> ExitCode {
         compact: cli.compact,
         time,
     };
-    match app.run(cli.command) {
+    match app.run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if format_conflict && accepts_compact && !error.usage {
@@ -965,7 +968,7 @@ mod tests {
             "5",
         ])
         .unwrap();
-        let Command::Search(args) = cli.command else {
+        let Some(Command::Search(args)) = cli.command else {
             panic!("search options must parse as a search command");
         };
         assert_eq!(
