@@ -68,6 +68,7 @@ fn serve(listener: &TcpListener, expected: Expected) {
             ),
         }
     };
+    connection.set_nonblocking(false).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

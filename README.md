@@ -4,14 +4,14 @@ A native Rust CLI for X. The executable is named `tweetctl` and runs without a P
 
 ## Install
 
-Run the following commands from a checkout with Rust 1.89 or later.
+Install from crates.io with Rust 1.89 or later.
 
 ```sh
-cargo install --locked --path .
+cargo install --locked tweetctl
 tweetctl --version
 ```
 
-For local development, run `cargo run -- --help` from the repository root.
+From a checkout, run `cargo install --locked --path .` to install the local source or `cargo run -- --help` to try it without installing.
 
 ## Authentication
 
