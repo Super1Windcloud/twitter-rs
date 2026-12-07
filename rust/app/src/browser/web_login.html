@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect X to tweetctl</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+    body { margin: 0; padding: 2rem 1.25rem; }
+    main { max-width: 32rem; margin: 6vh auto; }
+    h1 { font-size: 1.75rem; margin-bottom: .65rem; }
+    label { display: block; margin-top: 1rem; font-weight: 600; }
+    input, button { font: inherit; border: 1px solid GrayText; border-radius: .4rem; padding: .65rem .75rem; }
+    input { box-sizing: border-box; width: 100%; margin-top: .3rem; }
+    button { margin-top: 1rem; background: #08668b; color: white; border-color: #08668b; cursor: pointer; }
+    [role="alert"] { border-inline-start: .25rem solid #d28a35; padding-inline-start: .75rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Connect your X web session</h1>
+    <p>Open your signed-in X page and copy the Cookie and Authorization header values from a request in the browser's Network panel.</p>
+    <p>tweetctl uses your session in this terminal until you quit.</p>
+    <!--error-->
+    <form method="post" autocomplete="off">
+      <label for="cookie">X session cookie</label>
+      <input id="cookie" name="cookie" type="password" placeholder="auth_token=…; ct0=…" required spellcheck="false" maxlength="4096">
+      <label for="bearer">X web bearer token</label>
+      <input id="bearer" name="bearer" type="password" placeholder="Bearer …" required spellcheck="false" maxlength="2048">
+      <button type="submit">Connect to tweetctl</button>
+    </form>
+  </main>
+</body>
+</html>

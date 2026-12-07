@@ -23,6 +23,7 @@ pub(super) enum Action {
     Top,
     Bottom,
     Refresh,
+    WebLogin,
     Quit,
 }
 
@@ -185,7 +186,7 @@ impl State {
             Action::Refresh if online && self.pending.is_none() => {
                 load = Some(self.retry.take().unwrap_or(Load::Refresh));
             }
-            Action::Refresh | Action::Quit => {}
+            Action::Refresh | Action::WebLogin | Action::Quit => {}
         }
 
         if self.top != Position::default() {

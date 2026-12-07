@@ -25,6 +25,7 @@ pub(super) fn render(
     title: &str,
     state: &mut State,
     online: bool,
+    login_url: Option<&str>,
 ) -> Viewport {
     let [header, content, footer] = Layout::vertical([
         Constraint::Length(2),
@@ -75,13 +76,21 @@ pub(super) fn render(
         }
     }
     frame.render_widget(Paragraph::new(visible), area);
-    render_footer(frame, footer.inner(margin), state, online);
+    render_footer(frame, footer.inner(margin), state, online, login_url);
     viewport
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &State, online: bool) {
+fn render_footer(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &State,
+    online: bool,
+    login_url: Option<&str>,
+) {
     let muted = Style::default().fg(Color::DarkGray);
-    let status = if let Some(load) = &state.pending {
+    let status = if let Some(url) = login_url {
+        Span::styled(url, Style::default().fg(Color::Cyan))
+    } else if let Some(load) = &state.pending {
         Span::styled(load.label(), Style::default().fg(Color::Cyan))
     } else if let Some(message) = &state.message {
         Span::styled(one_line(message), Style::default().fg(Color::Yellow))
@@ -94,8 +103,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &State, online: bool)
     } else {
         Span::raw("")
     };
-    let controls = if online {
-        "↑↓ Scroll   PgUp/PgDn Page   r Refresh/retry   q Quit"
+    let controls = if login_url.is_some() {
+        "Complete web sign-in in your browser   q Quit"
+    } else if online {
+        "l Web login   ↑↓ Scroll   PgUp/PgDn Page   r Refresh   q Quit"
     } else {
         "↑↓ Scroll   PgUp/PgDn Page   q Quit"
     };

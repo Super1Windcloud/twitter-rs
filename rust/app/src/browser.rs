@@ -1,9 +1,10 @@
 mod state;
 mod view;
+mod web_login;
 
 use std::{
     io::{self, IsTerminal as _},
-    sync::mpsc::TryRecvError,
+    sync::{Arc, mpsc::TryRecvError},
     time::Duration,
 };
 
@@ -21,7 +22,7 @@ use serde_json::Value;
 
 use crate::{
     error::{Error, Result},
-    feed::{Loader, Options},
+    feed::{Loader, Options, Settings},
     local::{FilterConfig, RateLimit, TimeStyle},
 };
 
@@ -51,16 +52,29 @@ pub(crate) fn online(
     filter: Option<FilterConfig>,
     cursor: Option<String>,
 ) -> Result<()> {
-    let loader = Loader::start(options, rate, filter)?;
     run(
         title,
         State::new(time),
-        Some(loader),
+        Some(Arc::new(Settings {
+            options,
+            rate,
+            filter,
+        })),
         Some(Load::Initial(cursor)),
     )
 }
 
-fn run(title: &str, mut state: State, loader: Option<Loader>, first: Option<Load>) -> Result<()> {
+fn run(
+    mut title: &str,
+    mut state: State,
+    online: Option<Arc<Settings>>,
+    first: Option<Load>,
+) -> Result<()> {
+    let mut loader = online
+        .as_ref()
+        .map(|settings| Loader::start(Arc::clone(settings), None))
+        .transpose()?;
+    let mut login: Option<web_login::Session> = None;
     terminal::enable_raw_mode().map_err(terminal_error)?;
     let _restore = RestoreTerminal;
     let mut stdout = io::stdout();
@@ -73,12 +87,40 @@ fn run(title: &str, mut state: State, loader: Option<Loader>, first: Option<Load
     let mut viewport = view::Viewport::default();
     let mut dirty = true;
     loop {
+        if let (Some(settings), Some(session)) = (&online, &login) {
+            let result = match session.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(Error::api(
+                    "Web sign-in stopped. Press l to try again.",
+                ))),
+            };
+            if let Some(result) = result {
+                login = None;
+                match result
+                    .and_then(|credentials| Loader::start(Arc::clone(settings), Some(credentials)))
+                {
+                    Ok(replacement) => {
+                        title = if settings.options.following {
+                            "Following"
+                        } else {
+                            "For You"
+                        };
+                        state = State::new(state.time);
+                        state.start(&replacement, Load::Initial(None));
+                        loader = Some(replacement);
+                    }
+                    Err(error) => state.message = Some(error.message),
+                }
+                dirty = true;
+            }
+        }
         if let Some(loader) = &loader
             && let Some(load) = state.pending.take()
         {
             match loader.results.try_recv() {
                 Ok(result) => {
-                    state.complete(load, result);
+                    state.complete(load, result.map_err(timeline_error));
                     dirty = true;
                 }
                 Err(TryRecvError::Empty) => state.pending = Some(load),
@@ -90,7 +132,10 @@ fn run(title: &str, mut state: State, loader: Option<Loader>, first: Option<Load
         }
         if dirty {
             terminal
-                .draw(|frame| viewport = view::render(frame, title, &mut state, loader.is_some()))
+                .draw(|frame| {
+                    let login_url = login.as_ref().map(|session| session.url.as_str());
+                    viewport = view::render(frame, title, &mut state, loader.is_some(), login_url);
+                })
                 .map_err(terminal_error)?;
             dirty = false;
         }
@@ -104,6 +149,13 @@ fn run(title: &str, mut state: State, loader: Option<Loader>, first: Option<Load
         } else if let Some(action) = action(input, viewport.height) {
             if action == Action::Quit {
                 return Ok(());
+            }
+            if action == Action::WebLogin && online.is_some() {
+                if let Err(error) = open_login(&mut login) {
+                    state.message = Some(error.message);
+                }
+                dirty = true;
+                continue;
             }
             let next = state.act(action, viewport, loader.is_some());
             if let (Some(loader), Some(load)) = (&loader, next) {
@@ -131,6 +183,7 @@ fn action(event: Event, height: usize) -> Option<Action> {
                 KeyCode::Home => Some(Action::Top),
                 KeyCode::End => Some(Action::Bottom),
                 KeyCode::Char('r') if key.kind == KeyEventKind::Press => Some(Action::Refresh),
+                KeyCode::Char('l') if key.kind == KeyEventKind::Press => Some(Action::WebLogin),
                 _ => None,
             }
         }
@@ -141,6 +194,24 @@ fn action(event: Event, height: usize) -> Option<Action> {
         },
         _ => None,
     }
+}
+
+fn open_login(login: &mut Option<web_login::Session>) -> Result<()> {
+    let session = match login {
+        Some(session) => session,
+        None => login.insert(web_login::Session::start()?),
+    };
+    // The URL is also shown in the TUI for environments without a browser launcher.
+    let _ = open::that_detached(&session.url);
+    Ok(())
+}
+
+fn timeline_error(mut error: Error) -> Error {
+    if error.code == "not_authenticated" && error.status.is_none() {
+        error.message =
+            "Press l to connect an X web session, or set TWITTER_API_TOKEN for OAuth.".into();
+    }
+    error
 }
 
 fn terminal_error(error: io::Error) -> Error {

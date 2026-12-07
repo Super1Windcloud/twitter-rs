@@ -131,13 +131,24 @@ impl Operation {
     }
 }
 
-struct Credentials {
+#[derive(Clone)]
+pub(crate) struct Credentials {
     authorization: HeaderValue,
     cookie: HeaderValue,
     csrf: HeaderValue,
 }
 
 impl Credentials {
+    pub(crate) fn from_browser(cookie: &str, bearer: &str) -> Result<Self> {
+        let bearer = bearer.trim();
+        let bearer = match bearer.split_once(' ') {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token,
+            _ => bearer,
+        };
+        Self::from_explicit(cookie, "", "", bearer)?
+            .ok_or_else(|| Error::input("Enter an X session cookie and web bearer token."))
+    }
+
     fn from_env() -> Result<Option<Self>> {
         Self::from_explicit(
             &env::var("TWITTER_COOKIE_STRING").unwrap_or_default(),
@@ -234,14 +245,16 @@ pub(crate) struct Web<'a> {
 impl<'a> Web<'a> {
     pub(crate) fn from_env(rate: &'a RateLimit) -> Result<Option<Self>> {
         Credentials::from_env()?
-            .map(|credentials| {
-                Ok(Self {
-                    http: http_client()?,
-                    credentials,
-                    rate,
-                })
-            })
+            .map(|credentials| Self::with_credentials(rate, credentials))
             .transpose()
+    }
+
+    pub(crate) fn with_credentials(rate: &'a RateLimit, credentials: Credentials) -> Result<Self> {
+        Ok(Self {
+            http: http_client()?,
+            credentials,
+            rate,
+        })
     }
 
     pub(crate) fn feed(

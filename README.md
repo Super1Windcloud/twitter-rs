@@ -70,6 +70,8 @@ tweetctl feed --interactive --input exported.json
 
 Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
 
+Press `l` in an online timeline to open a local X web session setup page. Paste your session cookie containing `auth_token` and `ct0` and your X web bearer token. After submission, tweetctl switches to the web timeline and checks the session by loading the first page. The imported credentials last until you exit tweetctl.
+
 The interactive view requires a terminal. `--max` controls the requested batch size for online loading, and `--filter` applies to each loaded batch. With `--input`, browsing stays within the exported file.
 
 The CLI reads `./config.yaml`, then `~/.twitter-cli/config.yaml`, then embedded defaults. The configuration includes fetch counts, display time, ranking weights and retry delays. Last-list indices used by `show` are stored in `~/.twitter-cli/last_results.json` with a one-hour TTL. See [config.yaml](config.yaml).

@@ -1,5 +1,8 @@
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -10,7 +13,7 @@ use crate::{
     client::{self, PageRequest, XClient, item_id},
     error::{Error, Result},
     local::{FilterConfig, RateLimit, filter_tweets},
-    web::Web,
+    web::{Credentials, Web},
 };
 
 pub(crate) type Page = (Vec<Value>, Option<String>);
@@ -20,6 +23,12 @@ pub(crate) struct Options {
     pub following: bool,
     pub count: usize,
     pub include_promoted: bool,
+}
+
+pub(crate) struct Settings {
+    pub options: Options,
+    pub rate: RateLimit,
+    pub filter: Option<FilterConfig>,
 }
 
 enum Backend<'a> {
@@ -89,16 +98,17 @@ pub(crate) struct Loader {
 }
 
 impl Loader {
-    pub(crate) fn start(
-        options: Options,
-        rate: RateLimit,
-        filter: Option<FilterConfig>,
-    ) -> Result<Self> {
+    pub(crate) fn start(settings: Arc<Settings>, credentials: Option<Credentials>) -> Result<Self> {
         let (requests, incoming) = mpsc::sync_channel::<Option<String>>(1);
         let (outgoing, results) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("tweetctl-feed-loader".into())
             .spawn(move || {
+                let Settings {
+                    options,
+                    rate,
+                    filter,
+                } = &*settings;
                 let delay = Duration::from_secs_f64(rate.request_delay.clamp(0.0, 300.0));
                 let mut finished: Option<Instant> = None;
                 let mut reader = None;
@@ -108,12 +118,25 @@ impl Loader {
                     }
                     let active = match &mut reader {
                         Some(active) => Ok(active),
-                        empty => Reader::connect(&rate, options).map(|active| empty.insert(active)),
+                        empty => {
+                            let active = match &credentials {
+                                Some(credentials) => {
+                                    Web::with_credentials(rate, credentials.clone()).map(|web| {
+                                        Reader {
+                                            backend: Backend::Web(web),
+                                            options: *options,
+                                        }
+                                    })
+                                }
+                                None => Reader::connect(rate, *options),
+                            };
+                            active.map(|active| empty.insert(active))
+                        }
                     };
                     let result = active
                         .and_then(|active| active.fetch(cursor.as_deref(), ReadMode::Browser))
                         .map(|(posts, next)| {
-                            let posts = match &filter {
+                            let posts = match filter {
                                 Some(config) => filter_tweets(posts, config),
                                 None => posts,
                             };
