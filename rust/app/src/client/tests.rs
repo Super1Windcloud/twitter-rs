@@ -8,7 +8,7 @@ use std::{
 use reqwest::{Url, blocking::Client, header::HeaderValue, redirect::Policy};
 use serde_json::{Value, json};
 
-use super::{Action, MediaFile, PageRequest, XClient};
+use super::{Action, FollowOutcome, MediaFile, PageRequest, XClient};
 use crate::local::RateLimit;
 
 struct Expected {
@@ -40,6 +40,13 @@ impl Expected {
         Self {
             method: "POST",
             body: Some(body),
+            ..Self::get(path, reply)
+        }
+    }
+
+    fn delete(path: &'static str, reply: Value) -> Self {
+        Self {
+            method: "DELETE",
             ..Self::get(path, reply)
         }
     }
@@ -113,7 +120,11 @@ fn serve(listener: &TcpListener, expected: Expected) {
 }
 
 fn write_response(stream: &mut TcpStream, expected: &Expected) {
-    let body = expected.reply.to_string();
+    let body = if expected.status.starts_with("204 ") {
+        String::new()
+    } else {
+        expected.reply.to_string()
+    };
     write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
         expected.status, body.len(), expected.headers, body).unwrap();
 }
@@ -247,6 +258,126 @@ fn uses_documented_write_endpoints_and_does_not_retry_writes() {
 }
 
 #[test]
+fn delete_requires_confirmed_state_even_on_success_status() {
+    with_server(
+        vec![
+            Expected::delete("/2/tweets/19", json!({"data":{"deleted":false}})),
+            Expected {
+                status: "204 No Content",
+                ..Expected::delete("/2/tweets/19", Value::Null)
+            },
+            Expected::delete("/2/tweets/19", json!({"data":{"deleted":true}})),
+        ],
+        |client| {
+            for _ in 0..2 {
+                let error = client.act(Action::Delete, "19").unwrap_err();
+                assert_eq!(error.code, "api_error");
+                assert!(error.message.contains("deleted=true"));
+            }
+            client.act(Action::Delete, "19").unwrap();
+        },
+    );
+}
+
+#[test]
+fn confirms_requested_state_for_add_and_remove_actions() {
+    let cases = [
+        (Action::Like, "/2/users/7/likes", "liked", true),
+        (Action::Unlike, "/2/users/7/likes/19", "liked", false),
+        (Action::Bookmark, "/2/users/7/bookmarks", "bookmarked", true),
+        (
+            Action::Unbookmark,
+            "/2/users/7/bookmarks/19",
+            "bookmarked",
+            false,
+        ),
+        (Action::Repost, "/2/users/7/retweets", "retweeted", true),
+        (
+            Action::Unrepost,
+            "/2/users/7/retweets/19",
+            "retweeted",
+            false,
+        ),
+    ];
+    let requests = cases
+        .iter()
+        .flat_map(|&(_, path, field, active)| {
+            let reply = json!({"data":{(field):active}});
+            let mutation = if active {
+                Expected::post(path, json!({"tweet_id":"19"}), reply)
+            } else {
+                Expected::delete(path, reply)
+            };
+            [current_user(), mutation]
+        })
+        .collect();
+    with_server(requests, |client| {
+        for (action, _, _, _) in cases {
+            client.act(action, "19").unwrap();
+        }
+    });
+}
+
+#[test]
+fn reports_pending_follow_and_verifies_unfollow() {
+    with_server(
+        vec![
+            current_user(),
+            Expected::post(
+                "/2/users/7/following",
+                json!({"target_user_id":"9"}),
+                json!({"data":{"following":false,"pending_follow":true}}),
+            ),
+            current_user(),
+            Expected::delete("/2/users/7/following/9", json!({"data":{"following":true}})),
+            current_user(),
+            Expected::delete(
+                "/2/users/7/following/9",
+                json!({"data":{"following":false}}),
+            ),
+        ],
+        |client| {
+            assert_eq!(client.follow("9", true).unwrap(), FollowOutcome::Pending);
+            assert!(client.follow("9", false).is_err());
+            assert_eq!(client.follow("9", false).unwrap(), FollowOutcome::Complete);
+        },
+    );
+}
+
+fn current_user() -> Expected {
+    Expected::get(
+        "/2/users/me",
+        json!({"data":{"id":"7","name":"Fixture","username":"fixture"}}),
+    )
+}
+
+#[test]
+fn rejects_reported_problems_on_writes_while_preserving_partial_reads() {
+    let problem = json!([{"status":403,"detail":"fixture-token"}]);
+    with_server(
+        vec![
+            Expected::get(
+                "/2/users/me",
+                json!({"data":{"id":"7","name":"Fixture","username":"fixture"},"errors":problem}),
+            ),
+            Expected::post(
+                "/2/tweets",
+                json!({"text":"a post"}),
+                json!({"data":{"id":"19"},"errors":problem}),
+            ),
+        ],
+        |client| {
+            assert_eq!(client.me().unwrap()["id"], "7");
+            let error = client
+                .create_post("a post", None, None, vec![])
+                .unwrap_err();
+            assert_eq!(error.code, "not_authenticated");
+            assert!(!error.message.contains("fixture-token"));
+        },
+    );
+}
+
+#[test]
 fn does_not_follow_redirects_or_echo_server_bodies() {
     with_server(
         vec![Expected {
@@ -305,8 +436,9 @@ fn uploads_media_before_sending_the_post() {
             ),
             Expected {
                 method: "POST",
+                status: "204 No Content",
                 multipart_fields: &["name=\"segment_index\"", "name=\"media\"", "test-image"],
-                ..Expected::get("/2/media/upload/31/append", json!({}))
+                ..Expected::get("/2/media/upload/31/append", Value::Null)
             },
             Expected {
                 method: "POST",
@@ -326,6 +458,127 @@ fn uploads_media_before_sending_the_post() {
                     .unwrap(),
                 "32"
             );
+        },
+    );
+}
+
+#[test]
+fn missing_media_processing_state_does_not_submit_the_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.png");
+    std::fs::write(&path, "test-image").unwrap();
+    with_server(
+        vec![
+            Expected::post(
+                "/2/media/upload/initialize",
+                json!({"total_bytes":10,"media_type":"image/png","media_category":"tweet_image"}),
+                json!({"data":{"id":"31"}}),
+            ),
+            Expected {
+                method: "POST",
+                status: "204 No Content",
+                multipart_fields: &["name=\"segment_index\"", "name=\"media\"", "test-image"],
+                ..Expected::get("/2/media/upload/31/append", Value::Null)
+            },
+            Expected {
+                method: "POST",
+                ..Expected::get(
+                    "/2/media/upload/31/finalize",
+                    json!({"data":{"id":"31","processing_info":{"state":"pending","check_after_secs":1}}}),
+                )
+            },
+            Expected {
+                query: vec![("command", "STATUS"), ("media_id", "31")],
+                ..Expected::get("/2/media/upload", json!({"data":{"id":"31"}}))
+            },
+        ],
+        |client| {
+            let attachment = MediaFile::open(&path, false).unwrap();
+            let error = client
+                .create_post("image post", None, None, vec![attachment])
+                .unwrap_err();
+            assert_eq!(error.code, "media_upload_error");
+            assert!(error.message.contains("processing state"));
+        },
+    );
+}
+
+#[test]
+fn thread_filters_sibling_replies_and_resumes_within_the_same_page() {
+    let focal =
+        json!({"data":{"id":"10","conversation_id":"7","public_metrics":{"reply_count":2}}});
+    let reply = json!({"data":[
+        {"id":"13","conversation_id":"7","referenced_posts":[{"type":"replied_to","id":"8"}]},
+        {"id":"12","conversation_id":"7","referenced_posts":[{"type":"replied_to","id":"10"}]},
+        {"id":"11","conversation_id":"7","referenced_posts":[{"type":"replied_to","id":"10"}]}
+    ]});
+    let requests = || Expected {
+        query: vec![
+            ("query", "in_reply_to_tweet_id:10 -is:retweet"),
+            ("sort_order", "relevancy"),
+            ("max_results", "10"),
+        ],
+        ..Expected::get("/2/tweets/search/recent", reply.clone())
+    };
+    with_server(
+        vec![
+            Expected::get("/2/tweets/10", focal.clone()),
+            requests(),
+            Expected::get("/2/tweets/10", focal),
+            requests(),
+        ],
+        |client| {
+            let (posts, cursor) = client.thread("10", 2, None).unwrap();
+            assert_eq!(posts.len(), 2);
+            assert_eq!(posts[0]["id"], "10");
+            assert_eq!(posts[1]["id"], "12");
+            let (replies, next) = client
+                .thread(
+                    "10",
+                    2,
+                    Some(&cursor.expect("the current server page has one more reply")),
+                )
+                .unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], "11");
+            assert!(next.is_none());
+        },
+    );
+}
+
+#[test]
+fn single_post_limit_preserves_a_cursor_for_replies() {
+    let focal =
+        json!({"data":{"id":"10","conversation_id":"10","public_metrics":{"reply_count":1}}});
+    with_server(
+        vec![
+            Expected::get("/2/tweets/10", focal.clone()),
+            Expected::get("/2/tweets/10", focal),
+            Expected {
+                query: vec![
+                    ("query", "conversation_id:10 is:reply -is:retweet"),
+                    ("max_results", "10"),
+                ],
+                ..Expected::get(
+                    "/2/tweets/search/recent",
+                    json!({"data":[{"id":"11","referenced_posts":[{"type":"replied_to","id":"10"}]}]}),
+                )
+            },
+        ],
+        |client| {
+            let (posts, cursor) = client.thread("10", 1, None).unwrap();
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0]["id"], "10");
+            let (replies, next) = client
+                .thread(
+                    "10",
+                    1,
+                    Some(&cursor.expect("a first-page cursor when the focal has replies")),
+                )
+                .unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0]["id"], "11");
+            assert!(next.is_none());
         },
     );
 }

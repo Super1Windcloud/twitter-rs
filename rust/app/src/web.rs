@@ -1,4 +1,4 @@
-//! Read-only compatibility for personalized web timelines and Explore News.
+//! Read-only compatibility for X web timelines, post detail, and Explore News.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,7 +22,7 @@ use crate::{
     client::http_client,
     error::{Error, Result},
     local::{RateLimit, cache_directory, write_owner_only},
-    parser::{array, parse_timeline},
+    parser::{array, parse_bookmark_folders, parse_timeline, parse_tweet},
 };
 
 const GRAPHQL_URL: &str = "https://x.com/i/api/graphql/";
@@ -30,7 +30,7 @@ const PUBLIC_METADATA_URL: &str = "https://raw.githubusercontent.com/fa0311/twit
 const CACHE_FILE: &str = "query_ids_cache.json";
 const CACHE_TTL: f64 = 86_400.0;
 const MAX_COUNT: usize = 10_000;
-const FALLBACK_COUNT: usize = 4;
+const FALLBACK_COUNT: usize = 10;
 const FEATURES: &[&str] = &[
     "responsive_web_graphql_exclude_directive_enabled",
     "creator_subscriptions_tweet_preview_api_enabled",
@@ -56,6 +56,12 @@ enum Operation {
     Following,
     Explore,
     ExploreTimeline,
+    TweetDetail,
+    Article,
+    Bookmarks,
+    BookmarkFolders,
+    BookmarkFolder,
+    List,
 }
 
 impl Operation {
@@ -65,7 +71,63 @@ impl Operation {
             Self::Following => ("HomeLatestTimeline", "IVA5BUbeYPTrpYekQH7jiA"),
             Self::Explore => ("ExplorePage", "CVExg1KY6Ec9BioRBbI8Jg"),
             Self::ExploreTimeline => ("GenericTimelineById", "UToImY30uYcerTaw8gu21w"),
+            Self::TweetDetail => ("TweetDetail", "dQDdKtt882nl-Km98FJGSQ"),
+            Self::Article => ("TweetResultByRestId", "U8lc5aomF5krJzZ9vJ9wxg"),
+            Self::Bookmarks => ("Bookmarks", "fjf5b5Lu82lYMSBRhppK2g"),
+            Self::BookmarkFolders => ("BookmarkFoldersSlice", "i78YDd0Tza-dV4SYs58kRg"),
+            Self::BookmarkFolder => ("BookmarkFolderTimeline", "hNY7X2xE2N7HVF6Qb_mu6w"),
+            Self::List => ("ListLatestTweetsTimeline", "UMc_lPEeKz_WiKSY8ZT7yw"),
         }
+    }
+
+    fn query(self, variables: &Value) -> Vec<(&'static str, String)> {
+        let mut features = match self {
+            Self::Article => json!({
+                "longform_notetweets_consumption_enabled": true,
+                "responsive_web_twitter_article_tweet_consumption_enabled": true,
+                "longform_notetweets_rich_text_read_enabled": true,
+                "longform_notetweets_inline_media_enabled": true,
+                "articles_preview_enabled": true,
+                "responsive_web_graphql_exclude_directive_enabled": true,
+                "verified_phone_label_enabled": false,
+            }),
+            _ => FEATURES
+                .iter()
+                .map(|&name| (name.to_owned(), Value::Bool(true)))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+        };
+        let field_toggles = match self {
+            Self::TweetDetail => {
+                for name in [
+                    "verified_phone_label_enabled",
+                    "responsive_web_graphql_skip_user_profile_image_extensions_enabled",
+                    "tweet_awards_web_tipping_enabled",
+                    "responsive_web_enhance_cards_enabled",
+                ] {
+                    features[name] = Value::Bool(false);
+                }
+                Some(json!({
+                    "withArticleRichContentState": true,
+                    "withArticlePlainText": false,
+                    "withGrokAnalyze": false,
+                    "withDisallowedReplyControls": false,
+                }))
+            }
+            Self::Article => Some(json!({
+                "withArticleRichContentState": true,
+                "withArticlePlainText": true,
+            })),
+            _ => None,
+        };
+        let mut query = vec![
+            ("variables", variables.to_string()),
+            ("features", features.to_string()),
+        ];
+        if let Some(toggles) = field_toggles {
+            query.push(("fieldToggles", toggles.to_string()));
+        }
+        query
     }
 }
 
@@ -76,6 +138,15 @@ struct Credentials {
 }
 
 impl Credentials {
+    fn from_env() -> Result<Option<Self>> {
+        Self::from_explicit(
+            &env::var("TWITTER_COOKIE_STRING").unwrap_or_default(),
+            &env::var("TWITTER_AUTH_TOKEN").unwrap_or_default(),
+            &env::var("TWITTER_CT0").unwrap_or_default(),
+            &env::var("TWITTER_WEB_BEARER_TOKEN").unwrap_or_default(),
+        )
+    }
+
     fn from_explicit(cookie: &str, auth: &str, csrf: &str, bearer: &str) -> Result<Option<Self>> {
         if [cookie, auth, csrf, bearer]
             .iter()
@@ -162,13 +233,7 @@ pub(crate) struct Web<'a> {
 
 impl<'a> Web<'a> {
     pub(crate) fn from_env(rate: &'a RateLimit) -> Result<Option<Self>> {
-        let credentials = Credentials::from_explicit(
-            &env::var("TWITTER_COOKIE_STRING").unwrap_or_default(),
-            &env::var("TWITTER_AUTH_TOKEN").unwrap_or_default(),
-            &env::var("TWITTER_CT0").unwrap_or_default(),
-            &env::var("TWITTER_WEB_BEARER_TOKEN").unwrap_or_default(),
-        )?;
-        credentials
+        Credentials::from_env()?
             .map(|credentials| {
                 Ok(Self {
                     http: http_client()?,
@@ -191,9 +256,81 @@ impl<'a> Web<'a> {
         } else {
             Operation::Home
         };
-        feed_pages(self.rate, count, include_promoted, cursor, |variables| {
-            self.graphql(operation, variables)
+        timeline_pages(
+            self.rate,
+            count,
+            cursor,
+            Timeline::Feed { include_promoted },
+            |variables| self.graphql(operation, variables),
+        )
+    }
+
+    pub(crate) fn thread(
+        &self,
+        id: &str,
+        count: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        timeline_pages(
+            self.rate,
+            count,
+            cursor,
+            Timeline::Thread { id },
+            |variables| self.graphql(Operation::TweetDetail, variables),
+        )
+    }
+
+    pub(crate) fn article(&self, id: &str) -> Result<Value> {
+        let response = self.graphql(
+            Operation::Article,
+            &json!({
+                "tweetId": id,
+                "withCommunity": false,
+                "includePromotedContent": false,
+                "withVoice": false,
+            }),
+        )?;
+        article_result(&response, id)
+    }
+
+    pub(crate) fn bookmarks(
+        &self,
+        count: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        timeline_pages(self.rate, count, cursor, Timeline::Bookmarks, |variables| {
+            self.graphql(Operation::Bookmarks, variables)
         })
+    }
+
+    pub(crate) fn folders(&self) -> Result<Vec<Value>> {
+        folder_pages(|variables| self.graphql(Operation::BookmarkFolders, variables))
+    }
+
+    pub(crate) fn folder_posts(&self, id: &str, count: usize) -> Result<Vec<Value>> {
+        let (posts, _) = timeline_pages(
+            self.rate,
+            count,
+            None,
+            Timeline::BookmarkFolder { id },
+            |variables| self.graphql(Operation::BookmarkFolder, variables),
+        )?;
+        Ok(posts)
+    }
+
+    pub(crate) fn list(
+        &self,
+        id: &str,
+        count: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        timeline_pages(
+            self.rate,
+            count,
+            cursor,
+            Timeline::List { id },
+            |variables| self.graphql(Operation::List, variables),
+        )
     }
 
     pub(crate) fn news(&self, count: usize) -> Result<Vec<Value>> {
@@ -231,7 +368,7 @@ impl<'a> Web<'a> {
                 if !valid_query_id(query_id) {
                     return Err(Error::input(format!("Invalid TWITTER_QID_{name}")));
                 }
-                return self.get(name, query_id, variables);
+                return self.get(operation, query_id, variables);
             }
         }
 
@@ -244,19 +381,19 @@ impl<'a> Web<'a> {
             .map(String::as_str)
             .filter(|value| valid_query_id(value))
             .unwrap_or(fallback);
-        match self.get(name, query_id, variables) {
+        match self.get(operation, query_id, variables) {
             Err(error) if is_stale_query(&error) => {
                 if let Ok(ids) = fetch_query_ids(&self.http)
                     && let Some(next) = ids.get(name).filter(|next| *next != query_id)
                 {
-                    let result = self.get(name, next, variables);
+                    let result = self.get(operation, next, variables);
                     if result.is_ok() {
                         let _ = save_cache(ids);
                     }
                     return result;
                 }
                 if query_id != fallback {
-                    return self.get(name, fallback, variables);
+                    return self.get(operation, fallback, variables);
                 }
                 Err(error)
             }
@@ -264,17 +401,10 @@ impl<'a> Web<'a> {
         }
     }
 
-    fn get(&self, operation: &str, query_id: &str, variables: &Value) -> Result<Value> {
-        let features: Value = FEATURES
-            .iter()
-            .map(|&name| (name.to_owned(), Value::Bool(true)))
-            .collect::<serde_json::Map<_, _>>()
-            .into();
-        let query = [
-            ("variables", variables.to_string()),
-            ("features", features.to_string()),
-        ];
-        let url = format!("{GRAPHQL_URL}{query_id}/{operation}");
+    fn get(&self, operation: Operation, query_id: &str, variables: &Value) -> Result<Value> {
+        let (name, _) = operation.route();
+        let query = operation.query(variables);
+        let url = format!("{GRAPHQL_URL}{query_id}/{name}");
         let mut attempts = 0;
         loop {
             // Attach credentials only to this fixed X origin. The shared client disables redirects.
@@ -333,11 +463,93 @@ impl<'a> Web<'a> {
     }
 }
 
-fn feed_pages(
+pub(crate) fn has_credentials() -> Result<bool> {
+    Ok(Credentials::from_env()?.is_some())
+}
+
+#[derive(Clone, Copy)]
+enum Timeline<'a> {
+    Feed { include_promoted: bool },
+    Thread { id: &'a str },
+    Bookmarks,
+    BookmarkFolder { id: &'a str },
+    List { id: &'a str },
+}
+
+impl Timeline<'_> {
+    fn variables(self, count: usize) -> Value {
+        match self {
+            Self::Feed { include_promoted } => json!({
+                "count": count,
+                "includePromotedContent": include_promoted,
+                "latestControlAvailable": true,
+                "requestContext": "launch",
+            }),
+            Self::Thread { id } => json!({
+                "count": count,
+                "focalTweetId": id,
+                "referrer": "tweet",
+                "with_rux_injections": false,
+                "includePromotedContent": true,
+                "rankingMode": "Relevance",
+                "withCommunity": true,
+                "withQuickPromoteEligibilityTweetFields": true,
+                "withBirdwatchNotes": true,
+                "withVoice": true,
+            }),
+            Self::Bookmarks => Self::Feed {
+                include_promoted: false,
+            }
+            .variables(count),
+            Self::BookmarkFolder { id } => json!({
+                "count": count,
+                "bookmark_collection_id": id,
+                "includePromotedContent": false,
+            }),
+            Self::List { id } => json!({"count": count, "listId": id}),
+        }
+    }
+
+    fn parse(self, response: &Value) -> (Vec<Value>, Option<String>) {
+        match self {
+            Self::Feed { include_promoted } => parse_timeline(response, include_promoted),
+            Self::Thread { .. } => {
+                let primary =
+                    &response["data"]["tweetResult"]["result"]["timeline"]["instructions"];
+                let instructions = if array(primary).is_empty() {
+                    &response["data"]["threaded_conversation_with_injections_v2"]["instructions"]
+                } else {
+                    primary
+                };
+                parse_timeline(instructions, true)
+            }
+            Self::Bookmarks => {
+                let data = &response["data"];
+                let instructions = &data["bookmark_timeline"]["timeline"]["instructions"];
+                let instructions = if instructions.is_null() {
+                    &data["bookmark_timeline_v2"]["timeline"]["instructions"]
+                } else {
+                    instructions
+                };
+                parse_timeline(instructions, true)
+            }
+            Self::BookmarkFolder { .. } => parse_timeline(
+                &response["data"]["bookmark_collection_timeline"]["timeline"]["instructions"],
+                true,
+            ),
+            Self::List { .. } => parse_timeline(
+                &response["data"]["list"]["tweets_timeline"]["timeline"]["instructions"],
+                true,
+            ),
+        }
+    }
+}
+
+fn timeline_pages(
     rate: &RateLimit,
     count: usize,
-    include_promoted: bool,
-    cursor: Option<&str>,
+    start_cursor: Option<&str>,
+    timeline: Timeline<'_>,
     mut fetch: impl FnMut(&Value) -> Result<Value>,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let count = count.min(rate.max_count).min(MAX_COUNT);
@@ -347,7 +559,7 @@ fn feed_pages(
     let mut tweets = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut seen_cursors = HashSet::new();
-    let mut cursor = cursor
+    let mut cursor = start_cursor
         .filter(|cursor| !cursor.is_empty())
         .map(str::to_owned);
     for attempt in 0..count.div_ceil(20) + 2 {
@@ -359,16 +571,11 @@ fn feed_pages(
                 rate.request_delay.clamp(0.0, 300.0),
             ));
         }
-        let mut variables = json!({
-            "count": (count - tweets.len() + 5).min(40),
-            "includePromotedContent": include_promoted,
-            "latestControlAvailable": true,
-            "requestContext": "launch",
-        });
+        let mut variables = timeline.variables((count - tweets.len() + 5).min(40));
         if let Some(cursor) = cursor {
             variables["cursor"] = json!(cursor);
         }
-        let (page, next_cursor) = parse_timeline(&fetch(&variables)?, include_promoted);
+        let (page, next_cursor) = timeline.parse(&fetch(&variables)?);
         for tweet in page {
             if let Some(id) = tweet["id"].as_str().filter(|id| !id.is_empty())
                 && seen_ids.insert(id.to_owned())
@@ -381,8 +588,47 @@ fn feed_pages(
             break;
         }
     }
+    if let Timeline::Thread { id } = timeline
+        && start_cursor.is_none()
+    {
+        let focal = tweets
+            .iter()
+            .position(|tweet| tweet["id"] == id)
+            .ok_or_else(|| {
+                Error::missing(format!(
+                    "Tweet {id} was not returned by the TweetDetail response"
+                ))
+            })?;
+        tweets[..=focal].rotate_right(1);
+    }
     tweets.truncate(count);
     Ok((tweets, cursor))
+}
+
+fn folder_pages(mut fetch: impl FnMut(&Value) -> Result<Value>) -> Result<Vec<Value>> {
+    let mut folders = Vec::new();
+    let mut cursor = None;
+    let mut seen_cursors = HashSet::new();
+    for _ in 0..10 {
+        let variables = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let (page, next) = parse_bookmark_folders(&fetch(&variables)?);
+        folders.extend(page);
+        cursor = next.filter(|next| seen_cursors.insert(next.clone()));
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(folders)
+}
+
+fn article_result(response: &Value, id: &str) -> Result<Value> {
+    let result = &response["data"]["tweetResult"]["result"];
+    if result.is_null() {
+        return Err(Error::missing(format!("Article not found: tweet_id={id}")));
+    }
+    parse_tweet(result)
+        .filter(|post| !post["articleTitle"].is_null() || !post["articleText"].is_null())
+        .ok_or_else(|| Error::missing(format!("Tweet {id} has no article content")))
 }
 
 fn is_stale_query(error: &Error) -> bool {
@@ -705,7 +951,10 @@ fn news_stories(instructions: &Value, count: usize) -> Vec<Value> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{Credentials, feed_pages, news_stories, stale_payload, valid_query_id};
+    use super::{
+        Credentials, Operation, Timeline, article_result, folder_pages, news_stories,
+        stale_payload, timeline_pages, valid_query_id,
+    };
     use crate::local::RateLimit;
 
     #[test]
@@ -752,20 +1001,190 @@ mod tests {
             ..RateLimit::default()
         };
         let mut cursors = Vec::new();
-        let (tweets, cursor) = feed_pages(&rate, 15, false, Some("older"), |variables| {
-            cursors.push(variables["cursor"].as_str().map(str::to_owned));
-            assert_eq!(variables["count"], 20);
-            assert_eq!(variables["includePromotedContent"], false);
-            Ok(
-                json!({"data": {"home": {"home_timeline_urt": {"instructions": [
-                    {"entries": [{"content": {"cursorType": "Bottom", "value": "next"}}]}
-                ]}}}}),
-            )
-        })
+        let (tweets, cursor) = timeline_pages(
+            &rate,
+            15,
+            Some("older"),
+            Timeline::Feed {
+                include_promoted: false,
+            },
+            |variables| {
+                cursors.push(variables["cursor"].as_str().map(str::to_owned));
+                assert_eq!(variables["count"], 20);
+                assert_eq!(variables["includePromotedContent"], false);
+                Ok(
+                    json!({"data": {"home": {"home_timeline_urt": {"instructions": [
+                        {"entries": [{"content": {"cursorType": "Bottom", "value": "next"}}]}
+                    ]}}}}),
+                )
+            },
+        )
         .unwrap();
         assert!(tweets.is_empty());
         assert_eq!(cursor, None);
         assert_eq!(cursors, [Some("older".to_owned()), Some("next".to_owned())]);
+    }
+
+    #[test]
+    fn thread_positions_focal_before_truncation_and_keeps_cursor() {
+        let rate = RateLimit {
+            max_count: 1,
+            ..RateLimit::default()
+        };
+        let fixture = include_str!("../../../tests/fixtures/tweet_detail.json");
+        let (posts, cursor) = timeline_pages(
+            &rate,
+            20,
+            None,
+            Timeline::Thread { id: "101" },
+            |variables| {
+                assert_eq!(variables["focalTweetId"], "101");
+                assert_eq!(variables["rankingMode"], "Relevance");
+                assert_eq!(variables["count"], 6);
+                assert!(variables.get("requestContext").is_none());
+                let query = Operation::TweetDetail.query(variables);
+                let (_, toggles) = &query[2];
+                let toggles: Value = serde_json::from_str(toggles).unwrap();
+                assert_eq!(toggles["withArticleRichContentState"], true);
+                assert_eq!(toggles["withArticlePlainText"], false);
+                Ok(serde_json::from_str(fixture).unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["id"], "101");
+        assert_eq!(cursor.as_deref(), Some("conversation-cursor"));
+    }
+
+    #[test]
+    fn thread_continuation_accepts_pages_without_focal_and_deduplicates() {
+        let rate = RateLimit {
+            request_delay: 0.0,
+            ..RateLimit::default()
+        };
+        let legacy: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/tweet_detail.json"))
+                .unwrap();
+        let mut instructions =
+            legacy["data"]["threaded_conversation_with_injections_v2"]["instructions"].clone();
+        let items = instructions[0]["entries"][0]["content"]["items"]
+            .as_array_mut()
+            .unwrap();
+        items.push(items[0].clone());
+        let mut cursors = Vec::new();
+        let (posts, cursor) = timeline_pages(&rate, 3, Some("previous"), Timeline::Thread { id: "900" }, |variables| {
+            cursors.push(variables["cursor"].as_str().unwrap().to_owned());
+            Ok(json!({
+                "data": {"tweetResult": {"result": {"timeline": {"instructions": instructions}}}}
+            }))
+        }).unwrap();
+        assert_eq!(
+            posts
+                .iter()
+                .map(|post| post["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["100", "101"]
+        );
+        assert_eq!(cursor, None);
+        assert_eq!(cursors, ["previous", "conversation-cursor"]);
+        let error = timeline_pages(&rate, 3, None, Timeline::Thread { id: "900" }, |_| {
+            Ok(json!({}))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "not_found");
+        assert!(error.message.contains("TweetDetail"));
+    }
+
+    #[test]
+    fn article_read_uses_article_fields_and_requires_article_content() {
+        let query = Operation::Article.query(&json!({"tweetId":"101"}));
+        let features: Value = serde_json::from_str(&query[1].1).unwrap();
+        let toggles: Value = serde_json::from_str(&query[2].1).unwrap();
+        assert_eq!(features["articles_preview_enabled"], true);
+        assert_eq!(toggles["withArticlePlainText"], true);
+
+        let mut response = json!({"data": {"tweetResult": {"result": {
+            "rest_id": "101", "core": {}, "legacy": {"full_text":"Article post"}
+        }}}});
+        assert_eq!(
+            article_result(&response, "101").unwrap_err().code,
+            "not_found"
+        );
+        response["data"]["tweetResult"]["result"]["article"] = json!({
+            "article_results": {"result": {
+                "title":"Example",
+                "content_state":{"blocks":[{"type":"unstyled","text":"Article body"}]}
+            }}
+        });
+        let post = article_result(&response, "101").unwrap();
+        assert_eq!(post["id"], "101");
+        assert_eq!(post["articleTitle"], "Example");
+        assert_eq!(post["articleText"], "Article body");
+    }
+
+    #[test]
+    fn list_and_bookmark_routes_keep_legacy_payloads_and_cursors() {
+        let rate = RateLimit::default();
+        let response: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/list_timeline.json"))
+                .unwrap();
+        let (posts, cursor) = timeline_pages(
+            &rate,
+            1,
+            Some("start"),
+            Timeline::List { id: "42" },
+            |variables| {
+                assert_eq!(
+                    variables,
+                    &json!({"count": 6, "listId": "42", "cursor": "start"})
+                );
+                Ok(response.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(posts[0]["id"], "700");
+        assert_eq!(cursor.as_deref(), Some("list-cursor"));
+        let instructions = &response["data"]["list"]["tweets_timeline"]["timeline"]["instructions"];
+        let (posts, cursor) = timeline_pages(&rate, 1, None, Timeline::Bookmarks, |variables| {
+            assert_eq!(variables["includePromotedContent"], false);
+            assert_eq!(variables["requestContext"], "launch");
+            Ok(json!({"data": {"bookmark_timeline_v2": {"timeline": {"instructions": instructions}}}}))
+        }).unwrap();
+        assert_eq!(posts[0]["id"], "700");
+        assert_eq!(cursor.as_deref(), Some("list-cursor"));
+        let (posts, _) = timeline_pages(&rate, 1, None, Timeline::BookmarkFolder { id: "folder-id" }, |variables| {
+            assert_eq!(variables, &json!({"count": 6, "bookmark_collection_id": "folder-id", "includePromotedContent": false}));
+            Ok(json!({"data": {"bookmark_collection_timeline": {"timeline": {"instructions": instructions}}}}))
+        }).unwrap();
+        assert_eq!(posts[0]["id"], "700");
+    }
+
+    #[test]
+    fn bookmark_folders_continue_from_the_slice_cursor() {
+        let mut requests = Vec::new();
+        let folders = folder_pages(|variables| {
+            requests.push(variables.clone());
+            let (folder_id, next) = if variables["cursor"].is_null() {
+                ("1", Some("next"))
+            } else {
+                ("2", None)
+            };
+            Ok(json!({"data": {"viewer": {"user_results": {"result": {
+                "bookmark_collections_slice": {
+                    "items": [{"id": folder_id, "name": "Folder"}],
+                    "slice_info": {"next_cursor": next}
+                }
+            }}}}}))
+        })
+        .unwrap();
+        assert_eq!(requests, [json!({}), json!({"cursor": "next"})]);
+        assert_eq!(
+            folders,
+            [
+                json!({"id": "1", "name": "Folder"}),
+                json!({"id": "2", "name": "Folder"})
+            ]
+        );
     }
 
     #[test]

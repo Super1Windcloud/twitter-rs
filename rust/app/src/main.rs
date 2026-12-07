@@ -20,16 +20,41 @@ use serde_json::{Value, json};
 
 use crate::{
     args::{BookmarkCommand, Cli, Command, MediaArgs, OutputArgs, TimelineArgs},
-    client::{Action, MediaFile, PageRequest, XClient, item_id, numeric_id},
+    client::{Action, FollowOutcome, MediaFile, PageRequest, XClient, item_id, numeric_id},
     error::{Error, Result},
     local::{Config, SearchOptions, TimeStyle},
-    output::{Mode, line, text},
+    output::{Mode, human_line, line, text},
 };
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Delete(args) = &cli.command
+        && let Err(error) = confirm_delete(args.yes)
+    {
+        eprintln!("{error}");
+        return ExitCode::from(1);
+    }
     let flags = output_args(&cli.command);
-    let mode = match Mode::resolve(&flags) {
+    let format_conflict = flags.as_json && flags.as_yaml;
+    let accepts_compact = cli.compact
+        && matches!(
+            &cli.command,
+            Command::Feed(_)
+                | Command::Favorites(_)
+                | Command::Bookmarks(_)
+                | Command::UserPosts(_)
+                | Command::Likes(_)
+                | Command::Search(_)
+                | Command::List(_)
+                | Command::Tweet(_)
+                | Command::Show(_)
+        );
+    let effective_flags = if format_conflict && accepts_compact {
+        OutputArgs::default()
+    } else {
+        flags
+    };
+    let mode = match Mode::resolve(&effective_flags) {
         Ok(mode) => mode,
         Err(error) => {
             Mode::Human.error(&error);
@@ -57,6 +82,10 @@ fn main() -> ExitCode {
     match app.run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if format_conflict && accepts_compact && !error.usage {
+                Mode::Human.error(&Error::usage("Use only one of --json or --yaml."));
+                return ExitCode::from(2);
+            }
             app.mode.error(&error);
             ExitCode::from(if error.usage { 2 } else { 1 })
         }
@@ -126,6 +155,13 @@ impl App {
         XClient::new(&self.config.rate_limit)
     }
 
+    fn web(&self) -> Result<Option<web::Web<'_>>> {
+        if client::token().is_some() {
+            return Ok(None);
+        }
+        web::Web::from_env(&self.config.rate_limit)
+    }
+
     fn count(&self, value: Option<i64>) -> Result<usize> {
         self.config.fetch_count(value).map_err(Error::api)
     }
@@ -146,9 +182,7 @@ impl App {
                     )
                 } else {
                     let count = self.count(args.timeline.max_count)?;
-                    if client::token().is_none()
-                        && let Some(web) = web::Web::from_env(&self.config.rate_limit)?
-                    {
+                    if let Some(web) = self.web()? {
                         web.feed(
                             following,
                             count,
@@ -157,6 +191,11 @@ impl App {
                         )?
                     } else {
                         let client = self.client()?;
+                        if args.include_promoted {
+                            return Err(Error::input(
+                                "--include-promoted requires the X web feed.",
+                            ));
+                        }
                         let me = client.me()?;
                         let path =
                             format!("users/{}/timelines/reverse_chronological", item_id(&me)?);
@@ -170,7 +209,7 @@ impl App {
                 self.timeline(posts, next, &args.timeline, title)
             }
             Command::Bookmarks(args) => match args.section {
-                None => self.bookmarks(&args.timeline, args.cursor.as_deref(), true),
+                None => self.bookmarks(&args.timeline, args.cursor.as_deref()),
                 Some(BookmarkCommand::Folders(mut folder)) => {
                     folder.inherit(&args.timeline);
                     self.bookmark_folder(
@@ -180,7 +219,7 @@ impl App {
                     )
                 }
             },
-            Command::Favorites(timeline) => self.bookmarks(&timeline, None, false),
+            Command::Favorites(timeline) => self.bookmarks(&timeline, None),
             Command::User(args) => {
                 let user = self.client()?.user(&args.screen_name)?;
                 if self.mode == Mode::Human {
@@ -206,14 +245,19 @@ impl App {
             }
             Command::Search(args) => self.search(args),
             Command::List(args) => {
-                numeric_id(&args.list_id, "list ID")?;
-                let path = format!("lists/{}/tweets", args.list_id);
                 let count = self.count(args.max_count)?;
-                let page = PageRequest {
-                    cursor: args.cursor.as_deref(),
-                    ..PageRequest::new(&path, count)
+                let cursor = args.cursor.as_deref();
+                let (posts, next) = if let Some(web) = self.web()? {
+                    web.list(&args.list_id, count, cursor)?
+                } else {
+                    numeric_id(&args.list_id, "list ID")?;
+                    let path = format!("lists/{}/tweets", args.list_id);
+                    let page = PageRequest {
+                        cursor,
+                        ..PageRequest::new(&path, count)
+                    };
+                    self.client()?.posts(page, &[])?
                 };
-                let (posts, next) = self.client()?.posts(page, &[])?;
                 let timeline = TimelineArgs {
                     max_count: args.max_count,
                     do_filter: args.do_filter,
@@ -313,19 +357,14 @@ impl App {
             Command::Unfavorite(args) | Command::Unbookmark(args) => {
                 self.action(Action::Unbookmark, "removing_bookmark", &args.tweet_id)
             }
-            Command::Delete(args) => {
-                confirm_delete(args.yes)?;
-                self.action(Action::Delete, "deleting_tweet", &args.tweet_id)
-            }
+            Command::Delete(args) => self.action(Action::Delete, "deleting_tweet", &args.tweet_id),
             Command::Follow(args) => self.follow(&args.screen_name, true),
             Command::Unfollow(args) => self.follow(&args.screen_name, false),
             Command::Status(_) => self.auth_status(true),
             Command::Whoami(_) => self.auth_status(false),
             Command::News(args) => {
                 let count = usize::try_from(args.max_count).unwrap_or(usize::MAX);
-                let stories = if client::token().is_none()
-                    && let Some(web) = web::Web::from_env(&self.config.rate_limit)?
-                {
+                let stories = if let Some(web) = self.web()? {
                     web.news(count)?
                 } else {
                     self.client()?.news(count)?
@@ -333,16 +372,16 @@ impl App {
                 if self.mode != Mode::Human {
                     return self.mode.success(json!(stories), None);
                 }
-                line("📰 News stories")?;
+                human_line("📰 News stories")?;
                 for story in &stories {
-                    line(&format!(
+                    human_line(&format!(
                         "{}. {} — {}",
                         story["rank"],
                         text(story, "title"),
                         text(story, "context")
                     ))?;
                     if let Some(url) = story["url"].as_str() {
-                        line(url)?;
+                        human_line(url)?;
                     }
                 }
                 Ok(())
@@ -390,29 +429,23 @@ impl App {
         }
     }
 
-    fn bookmarks(
-        &self,
-        options: &TimelineArgs,
-        cursor: Option<&str>,
-        paginated: bool,
-    ) -> Result<()> {
+    fn bookmarks(&self, options: &TimelineArgs, cursor: Option<&str>) -> Result<()> {
         let count = self.count(options.max_count)?;
-        let client = self.client()?;
-        let me = client.me()?;
-        let path = format!("users/{}/bookmarks", item_id(&me)?);
-        let (posts, next) = client.posts(
-            PageRequest {
-                cursor,
-                ..PageRequest::new(&path, count)
-            },
-            &[],
-        )?;
-        self.timeline(
-            posts,
-            if paginated { next } else { None },
-            options,
-            "🔖 Bookmarks",
-        )
+        let (posts, next) = if let Some(web) = self.web()? {
+            web.bookmarks(count, cursor)?
+        } else {
+            let client = self.client()?;
+            let me = client.me()?;
+            let path = format!("users/{}/bookmarks", item_id(&me)?);
+            client.posts(
+                PageRequest {
+                    cursor,
+                    ..PageRequest::new(&path, count)
+                },
+                &[],
+            )?
+        };
+        self.timeline(posts, next, options, "🔖 Bookmarks")
     }
 
     fn bookmark_folder(
@@ -421,14 +454,20 @@ impl App {
         folder: Option<&str>,
         since: Option<&str>,
     ) -> Result<()> {
-        if let Some(date) = since {
+        if folder.is_some()
+            && let Some(date) = since
+        {
             local::filter_since(Vec::new(), date).map_err(Error::input)?;
         }
-        let client = self.client()?;
-        let me = client.me()?;
-        let user_id = item_id(&me)?;
+        let web = self.web()?;
         let Some(folder) = folder else {
-            let folders = client.folders(user_id)?;
+            let folders = if let Some(web) = web {
+                web.folders()?
+            } else {
+                let client = self.client()?;
+                let me = client.me()?;
+                client.folders(item_id(&me)?)?
+            };
             if let Some(path) = &options.output_file {
                 Mode::Json.save(path, &json!(folders))?;
             }
@@ -438,9 +477,9 @@ impl App {
             if self.mode != Mode::Human {
                 return self.mode.success(json!(folders), None);
             }
-            line(&format!("📂 Bookmark folders — {}", folders.len()))?;
+            human_line(&format!("📂 Bookmark folders — {}", folders.len()))?;
             for folder in folders {
-                line(&format!(
+                human_line(&format!(
                     "{}  {}",
                     text(&folder, "id"),
                     text(&folder, "name")
@@ -448,10 +487,16 @@ impl App {
             }
             return Ok(());
         };
-        numeric_id(folder, "folder ID")?;
-        let path = format!("users/{user_id}/bookmarks/folders/{folder}");
-        let (mut posts, _) =
-            client.folder_posts(PageRequest::new(&path, self.count(options.max_count)?))?;
+        let count = self.count(options.max_count)?;
+        let mut posts = if let Some(web) = web {
+            web.folder_posts(folder, count)?
+        } else {
+            numeric_id(folder, "folder ID")?;
+            let client = self.client()?;
+            let me = client.me()?;
+            let path = format!("users/{}/bookmarks/folders/{folder}", item_id(&me)?);
+            client.folder_posts(PageRequest::new(&path, count))?.0
+        };
         if let Some(date) = since {
             posts = local::filter_since(posts, date).map_err(Error::input)?;
         }
@@ -517,47 +562,15 @@ impl App {
             ));
         }
         let count = self.count(args.timeline.max_count)?;
-        let client = self.client()?;
-        let mut query = local::build_search_query(SearchOptions {
-            query: &args.query,
-            from_user: args.from_user.as_deref(),
-            to_user: args.to_user.as_deref(),
-            lang: args.lang.as_deref(),
-            since: None,
-            until: None,
-            has: &[],
-            exclude: &[],
-            min_likes: None,
-            min_retweets: None,
-        })
-        .map_err(Error::usage)?;
-        for name in &args.has {
-            query.push_str(&format!(" has:{name}"));
-        }
-        for name in &args.exclude {
-            let operator = match name.as_str() {
-                "retweets" => "-is:retweet",
-                "replies" => "-is:reply",
-                _ => "-has:links",
-            };
-            query.push(' ');
-            query.push_str(operator);
-        }
-        if args.product == "Photos" {
-            query.push_str(" has:images");
-        }
-        if args.product == "Videos" {
-            query.push_str(" has:videos");
-        }
-        if query.trim().is_empty() {
-            return Err(Error::usage(
-                "X API search requires a query term or a content filter.",
-            ));
-        }
-        let start = args.since.map(|date| format!("{}T00:00:00Z", date.trim()));
-        let end = args.until.map(|date| format!("{}T00:00:00Z", date.trim()));
+        let query = oauth_query(&args)?;
+        let start = local::parse_search_date("--since", args.since.as_deref())
+            .map_err(Error::usage)?
+            .map(|date| format!("{date}T00:00:00Z"));
+        let end = local::parse_search_date("--until", args.until.as_deref())
+            .map_err(Error::usage)?
+            .map(|date| format!("{date}T00:00:00Z"));
         let mut params = vec![
-            ("query", query.trim()),
+            ("query", query.as_str()),
             (
                 "sort_order",
                 if args.product == "Top" {
@@ -578,20 +591,13 @@ impl App {
         } else {
             "tweets/search/recent"
         };
-        let (mut posts, _) = client.posts(
+        let (posts, _) = self.client()?.posts(
             PageRequest {
                 min: 10,
                 ..PageRequest::new(path, count)
             },
             &params,
         )?;
-        posts.retain(|post| {
-            args.min_likes
-                .is_none_or(|count| post["metrics"]["likes"].as_u64().unwrap_or_default() >= count)
-                && args.min_retweets.is_none_or(|count| {
-                    post["metrics"]["retweets"].as_u64().unwrap_or_default() >= count
-                })
-        });
         self.timeline(posts, None, &args.timeline, "🔍 Search results")
     }
 
@@ -604,28 +610,19 @@ impl App {
         destination: Option<&Path>,
     ) -> Result<()> {
         let count = self.count(max)?;
-        let client = self.client()?;
-        let (focal, conversation) = client.post(id)?;
-        let query = format!("conversation_id:{conversation} is:reply -is:retweet");
-        let show_focal = cursor.is_none();
-        let page = PageRequest {
-            min: 10,
-            cursor,
-            ..PageRequest::new(
-                "tweets/search/recent",
-                count.saturating_sub(usize::from(show_focal)),
-            )
+        let (posts, next) = if let Some(web) = self.web()? {
+            web.thread(id, count, cursor)?
+        } else {
+            self.client()?.thread(id, count, cursor)?
         };
-        let (mut posts, next) = client.posts(page, &[("query", &query)])?;
-        posts.retain(|post| text(post, "id") != id);
-        if show_focal {
-            posts.insert(0, focal);
-        }
         if let Some(path) = destination {
             Mode::Json.save(path, &json!(posts))?;
         }
         if self.compact {
             return output::compact(&posts);
+        }
+        if self.mode == Mode::Human {
+            return output::thread(&posts, cursor.is_none(), full, self.time);
         }
         self.display_posts(posts, next, "🐦 Tweet and replies", full, false)
     }
@@ -642,7 +639,11 @@ impl App {
             ));
         }
         let id = normalized(&args.tweet_id)?;
-        let (post, _) = self.client()?.post(&id)?;
+        let post = if let Some(web) = self.web()? {
+            web.article(&id)?
+        } else {
+            self.client()?.post(&id)?.0
+        };
         if post["articleTitle"].is_null() && post["articleText"].is_null() {
             return Err(Error::missing(format!("Tweet {id} has no article content")));
         }
@@ -654,8 +655,11 @@ impl App {
                 self.mode.save(path, &post)?;
             }
         }
-        if args.as_markdown || self.mode == Mode::Human {
+        if args.as_markdown {
             return line(markdown.strip_suffix('\n').unwrap_or(&markdown));
+        }
+        if self.mode == Mode::Human {
+            return human_line(markdown.trim_end());
         }
         self.mode.success(post, None)
     }
@@ -667,15 +671,27 @@ impl App {
             Embed::Quote(id) => ("quote", Some(id), "quotedId"),
         };
         if media.images.len() > 4 {
-            return Err(Error::usage("At most 4 images are allowed per tweet."));
+            return Err(Error::usage(format!(
+                "Too many images: max 4, got {}",
+                media.images.len()
+            )));
         }
         if media.videos.len() > 1 {
-            return Err(Error::usage("At most 1 video is allowed per tweet."));
+            return Err(Error::usage(format!(
+                "Too many videos: max 1, got {} (X allows 1 video per tweet)",
+                media.videos.len()
+            )));
         }
         if !media.images.is_empty() && !media.videos.is_empty() {
             return Err(Error::usage(
-                "Cannot mix --image and --video in the same tweet.",
+                "Attach images OR a video, not both (X allows one media type per tweet)",
             ));
+        }
+        for path in &media.images {
+            MediaFile::validate_format(path, false)?;
+        }
+        for path in &media.videos {
+            MediaFile::validate_format(path, true)?;
         }
         let id = raw
             .map(normalized)
@@ -723,25 +739,23 @@ impl App {
         let result = (|| {
             let client = self.client()?;
             let id = client.resolve_user(name)?;
-            client.follow(&id, follow)?;
-            self.mode.result(
-                json!({"success": true, "action": action, "screenName": name, "userId": id}),
-                "✅ Done.",
-            )
+            let outcome = client.follow(&id, follow)?;
+            let mut data =
+                json!({"success": true, "action": action, "screenName": name, "userId": id});
+            if outcome == FollowOutcome::Pending {
+                data["pendingFollow"] = json!(true);
+                return self.mode.result(data, "Follow request pending approval.");
+            }
+            self.mode.result(data, "✅ Done.")
         })();
         result.map_err(|err| err.with_details(json!({"action": action, "screenName": name})))
     }
 
     fn auth_status(&self, status: bool) -> Result<()> {
-        let mut user = self.client()?.me()?;
-        if let Some(fields) = user.as_object_mut() {
-            fields.shift_remove("createdAtISO");
-            fields.shift_remove("viewerFollowing");
-            fields.shift_remove("viewerFollowedBy");
-        }
+        let user = agent_user(self.client()?.me()?);
         if self.mode == Mode::Human {
             if status {
-                line("✅ Authenticated.")?;
+                human_line("✅ Authenticated.")?;
             }
             return output::show_user(&user);
         }
@@ -758,9 +772,22 @@ impl App {
             path.display().to_string()
         });
         let (auth, message) = if client::token().is_some() {
-            ("pass", "Credentials present (env:TWITTER_API_TOKEN)")
+            (
+                "pass",
+                "Credentials present (env:TWITTER_API_TOKEN)".to_owned(),
+            )
         } else {
-            ("warning", "Set TWITTER_API_TOKEN for X API access")
+            match web::has_credentials() {
+                Ok(true) => (
+                    "pass",
+                    "Credentials present (explicit X web session)".to_owned(),
+                ),
+                Ok(false) => (
+                    "warning",
+                    "Set TWITTER_API_TOKEN for X API access".to_owned(),
+                ),
+                Err(error) => ("warning", error.message),
+            }
         };
         let checks = vec![
             json!({"category": "deps", "status": "pass", "message": "Rust executable with reqwest/rustls"}),
@@ -770,7 +797,7 @@ impl App {
         ];
         if self.mode == Mode::Human {
             for check in &checks {
-                line(&format!(
+                human_line(&format!(
                     "{}: {} — {}",
                     text(check, "category"),
                     text(check, "status"),
@@ -790,26 +817,135 @@ fn normalized(raw: &str) -> Result<String> {
     Ok(id)
 }
 
-fn confirm_delete(yes: bool) -> Result<()> {
+fn agent_user(mut user: Value) -> Value {
+    if let Some(fields) = user.as_object_mut() {
+        if let Some(name) = fields.get("screenName").cloned() {
+            fields.insert("username".into(), name);
+        }
+        for key in ["createdAtISO", "viewerFollowing", "viewerFollowedBy"] {
+            fields.shift_remove(key);
+        }
+    }
+    user
+}
+
+fn oauth_query(args: &args::SearchArgs) -> Result<String> {
+    let base = local::build_search_query(SearchOptions {
+        query: &args.query,
+        from_user: args.from_user.as_deref(),
+        to_user: args.to_user.as_deref(),
+        lang: args.lang.as_deref(),
+        ..SearchOptions::default()
+    })
+    .map_err(Error::usage)?;
+    let mut terms = Vec::new();
+    if !base.is_empty() {
+        terms.push(base);
+    }
+    for name in &args.has {
+        let name = if name == "videos" { "video_link" } else { name };
+        terms.push(format!("has:{name}"));
+    }
+    for name in &args.exclude {
+        terms.push(
+            match name.as_str() {
+                "retweets" => "-is:retweet",
+                "replies" => "-is:reply",
+                _ => "-has:links",
+            }
+            .to_owned(),
+        );
+    }
+    if args.product == "Photos" {
+        terms.push("has:images".into());
+    }
+    if args.product == "Videos" && !args.has.iter().any(|name| name == "videos") {
+        terms.push("has:video_link".into());
+    }
+    if let Some(minimum) = args.min_likes {
+        terms.push(format!("min_likes:{minimum}"));
+    }
+    if let Some(minimum) = args.min_retweets {
+        terms.push(format!("min_reposts:{minimum}"));
+    }
+    if terms.is_empty() {
+        return Err(Error::usage(
+            "X API search requires a query term or a content filter.",
+        ));
+    }
+    Ok(terms.join(" "))
+}
+
+fn confirm_delete(yes: bool) -> std::result::Result<(), String> {
     if yes {
         return Ok(());
     }
-    {
-        let mut stderr = io::stderr().lock();
-        write!(
-            stderr,
-            "Are you sure you want to delete this tweet? [y/N]: "
-        )
-        .and_then(|()| stderr.flush())
-        .map_err(|err| Error::api(err.to_string()))?;
+    loop {
+        {
+            let mut stdout = io::stdout().lock();
+            write!(
+                stdout,
+                "Are you sure you want to delete this tweet? [y/N]: "
+            )
+            .and_then(|()| stdout.flush())
+            .map_err(|err| err.to_string())?;
+        }
+        let mut answer = String::new();
+        if io::stdin()
+            .read_line(&mut answer)
+            .map_err(|err| err.to_string())?
+            == 0
+        {
+            return Err("Aborted!".into());
+        }
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(()),
+            "" | "n" | "no" => return Err("Aborted!".into()),
+            _ => line("Error: invalid input").map_err(|err| err.message)?,
+        }
     }
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|err| Error::api(err.to_string()))?;
-    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        Ok(())
-    } else {
-        Err(Error::api("Aborted!"))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+    use serde_json::json;
+
+    use super::{Cli, Command, agent_user, oauth_query};
+
+    #[test]
+    fn account_status_keeps_both_username_spellings() {
+        let profile = json!({"screenName": "fixture", "id": "7", "createdAtISO": "", "viewerFollowing": false});
+        assert_eq!(
+            agent_user(profile),
+            json!({"screenName": "fixture", "username": "fixture", "id": "7"})
+        );
+    }
+
+    #[test]
+    fn oauth_search_sends_engagement_and_media_filters_to_the_provider() {
+        let cli = Cli::try_parse_from([
+            "twitter",
+            "search",
+            "rust",
+            "--type",
+            "videos",
+            "--has",
+            "videos",
+            "--exclude",
+            "retweets",
+            "--min-likes",
+            "7",
+            "--min-retweets",
+            "5",
+        ])
+        .unwrap();
+        let Command::Search(args) = cli.command else {
+            panic!("search options must parse as a search command");
+        };
+        assert_eq!(
+            oauth_query(&args).unwrap(),
+            "rust has:video_link -is:retweet min_likes:7 min_reposts:5"
+        );
     }
 }

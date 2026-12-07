@@ -408,7 +408,6 @@ pub(crate) fn parse_users(response: &Value) -> (Vec<Value>, Option<String>) {
 }
 
 /// Parse bookmark collection metadata together with the next collection token.
-#[cfg(test)]
 pub(crate) fn parse_bookmark_folders(response: &Value) -> (Vec<Value>, Option<String>) {
     let slice = &response["data"]["viewer"]["user_results"]["result"]["bookmark_collections_slice"];
     let folders = array(&slice["items"])

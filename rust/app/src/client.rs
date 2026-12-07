@@ -24,8 +24,7 @@ use crate::{
 };
 
 const API: &str = "https://api.x.com/2/";
-const USER_FIELDS: &str =
-    "created_at,description,entities,location,profile_image_url,public_metrics,url,verified";
+const USER_FIELDS: &str = "connection_status,created_at,description,entities,location,profile_image_url,public_metrics,url,verified";
 const POST_FIELDS: &str = "article,article_title,attachments,conversation_id,created_at,entities,lang,note_post,possibly_sensitive,public_metrics";
 const POST_QUERY: &[(&str, &str)] = &[
     ("post.fields", POST_FIELDS),
@@ -95,6 +94,53 @@ impl<'a> PageRequest<'a> {
             cursor_key: "pagination_token",
         }
     }
+
+    pub fn first_page_cursor(&self) -> String {
+        PartialPage::encode(self.min, 0, None)
+    }
+}
+
+struct PartialPage<'a> {
+    size: usize,
+    skip: usize,
+    token: Option<&'a str>,
+}
+
+impl<'a> PartialPage<'a> {
+    const PREFIX: &'static str = "v2-page:";
+
+    fn decode(cursor: &'a str, min: usize, max: usize) -> Result<Option<Self>> {
+        let Some(value) = cursor.strip_prefix(Self::PREFIX) else {
+            return Ok(None);
+        };
+        let invalid = || Error::input("Invalid pagination cursor");
+        let mut parts = value.splitn(3, ':');
+        let size = parts
+            .next()
+            .and_then(|size| size.parse().ok())
+            .ok_or_else(invalid)?;
+        let skip = parts
+            .next()
+            .and_then(|skip| skip.parse().ok())
+            .ok_or_else(invalid)?;
+        let token = parts.next().ok_or_else(invalid)?;
+        if !(min..=max).contains(&size) || skip >= size {
+            return Err(invalid());
+        }
+        Ok(Some(Self {
+            size,
+            skip,
+            token: (!token.is_empty()).then_some(token),
+        }))
+    }
+
+    fn encode(size: usize, skip: usize, token: Option<&str>) -> String {
+        format!(
+            "{}{size}:{skip}:{}",
+            Self::PREFIX,
+            token.unwrap_or_default()
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +152,12 @@ pub(crate) enum Action {
     Bookmark,
     Unbookmark,
     Delete,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FollowOutcome {
+    Complete,
+    Pending,
 }
 
 fn seconds(value: f64) -> Duration {
@@ -138,16 +190,48 @@ fn decode(response: Response) -> Result<Value> {
     let payload: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Error::api("Twitter API returned invalid JSON"))?;
     if payload["data"].is_null()
-        && let Some(first) = payload["errors"].get(0)
+        && let Some(error) = reported_error(&payload)
     {
-        return Err(Error::http(
-            first["status"]
-                .as_u64()
-                .and_then(|n| n.try_into().ok())
-                .unwrap_or(400),
-        ));
+        return Err(error);
     }
     Ok(payload)
+}
+
+fn reported_error(payload: &Value) -> Option<Error> {
+    let problem = payload["errors"].get(0).or_else(|| {
+        (payload["code"].is_number() && payload["message"].is_string()).then_some(payload)
+    })?;
+    let status = if matches!(problem["code"].as_u64(), Some(88 | 348 | 349)) {
+        429
+    } else {
+        problem["status"]
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| (400..600).contains(status))
+            .unwrap_or(400)
+    };
+    Some(Error::http(status))
+}
+
+fn decode_write(response: Response) -> Result<Value> {
+    let payload = decode(response)?;
+    if let Some(error) = reported_error(&payload) {
+        return Err(error);
+    }
+    if !payload.is_object() || !matches!(payload["errors"], Value::Null | Value::Array(_)) {
+        return Err(Error::api("Twitter API returned an invalid write response"));
+    }
+    Ok(payload)
+}
+
+fn confirm_write(response: &Value, field: &str, expected: bool) -> Result<()> {
+    if response["data"][field].as_bool() == Some(expected) {
+        Ok(())
+    } else {
+        Err(Error::api(format!(
+            "Twitter API did not confirm the requested state ({field}={expected})"
+        )))
+    }
 }
 
 pub(crate) fn item_id(value: &Value) -> Result<&str> {
@@ -224,7 +308,7 @@ impl<'a> XClient<'a> {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        decode(request.send().map_err(network_error)?)
+        decode_write(request.send().map_err(network_error)?)
     }
 
     pub fn me(&self) -> Result<Value> {
@@ -267,14 +351,68 @@ impl<'a> XClient<'a> {
         Ok((post, conversation.to_owned()))
     }
 
+    pub fn thread(
+        &self,
+        id: &str,
+        count: usize,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let (focal, conversation) = self.post(id)?;
+        let root = conversation == id;
+        let query = if root {
+            format!("conversation_id:{conversation} is:reply -is:retweet")
+        } else {
+            format!("in_reply_to_tweet_id:{id} -is:retweet")
+        };
+        let show_focal = cursor.is_none();
+        let count = count.min(self.rate.max_count).min(10_000);
+        let reply_count = count.saturating_sub(usize::from(show_focal));
+        let page = PageRequest {
+            min: 10,
+            cursor,
+            ..PageRequest::new("tweets/search/recent", reply_count)
+        };
+        if show_focal && reply_count == 0 {
+            let next = (focal["metrics"]["replies"].as_u64().unwrap_or_default() > 0)
+                .then(|| page.first_page_cursor());
+            return Ok((vec![focal], next));
+        }
+        let (mut posts, next) = self.posts_matching(
+            page,
+            &[("query", &query), ("sort_order", "relevancy")],
+            |post| {
+                post["id"].as_str() != Some(id)
+                    && (root || post["inReplyToStatusId"].as_str() == Some(id))
+            },
+        )?;
+        if show_focal {
+            posts.insert(0, focal);
+        }
+        Ok((posts, next))
+    }
+
     pub fn posts(
         &self,
         page: PageRequest<'_>,
         params: &[(&str, &str)],
     ) -> Result<(Vec<Value>, Option<String>)> {
+        self.posts_matching(page, params, |_| true)
+    }
+
+    fn posts_matching(
+        &self,
+        page: PageRequest<'_>,
+        params: &[(&str, &str)],
+        matches: impl Fn(&Value) -> bool,
+    ) -> Result<(Vec<Value>, Option<String>)> {
         let mut query = POST_QUERY.to_vec();
         query.extend_from_slice(params);
-        self.paginate(page, &query, parse_v2_tweets)
+        self.paginate(page, &query, |response| {
+            parse_v2_tweets(response)
+                .into_iter()
+                .filter(&matches)
+                .collect()
+        })
     }
 
     pub fn users(&self, page: PageRequest<'_>, params: &[(&str, &str)]) -> Result<Vec<Value>> {
@@ -355,7 +493,16 @@ impl<'a> XClient<'a> {
         let mut items = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut seen_tokens = HashSet::new();
-        let mut cursor = page.cursor.map(str::to_owned);
+        let partial = page
+            .cursor
+            .map(|cursor| PartialPage::decode(cursor, page.min, page.max))
+            .transpose()?
+            .flatten();
+        let mut cursor = match &partial {
+            Some(partial) => partial.token,
+            None => page.cursor,
+        }
+        .map(str::to_owned);
         let mut continuation = None;
         for attempt in 0..limit.div_ceil(page.max).saturating_mul(2).max(10) {
             if let Some(cursor) = &cursor
@@ -367,17 +514,36 @@ impl<'a> XClient<'a> {
                 thread::sleep(seconds(self.rate.request_delay));
             }
             let mut query = params.to_vec();
-            let size = (limit - items.len()).clamp(page.min, page.max).to_string();
-            query.push(("max_results", &size));
+            let resume = partial.as_ref().filter(|_| attempt == 0);
+            let size = resume.map_or_else(
+                || (limit - items.len()).clamp(page.min, page.max),
+                |page| page.size,
+            );
+            let size_parameter = size.to_string();
+            query.push(("max_results", &size_parameter));
             if let Some(cursor) = &cursor {
                 query.push((page.cursor_key, cursor));
             }
             let response = self.get(page.path, &query)?;
-            for item in normalize(&response) {
+            let mut page_items = normalize(&response)
+                .into_iter()
+                .enumerate()
+                .skip(resume.map_or(0, |page| page.skip))
+                .peekable();
+            while let Some((index, item)) = page_items.next() {
                 if let Ok(id) = item_id(&item)
                     && seen_ids.insert(id.to_owned())
                 {
                     items.push(item);
+                }
+                if items.len() == limit {
+                    if page_items.peek().is_some() && index + 1 < size {
+                        return Ok((
+                            items,
+                            Some(PartialPage::encode(size, index + 1, cursor.as_deref())),
+                        ));
+                    }
+                    break;
                 }
             }
             continuation = response["meta"]["next_token"]
@@ -389,53 +555,62 @@ impl<'a> XClient<'a> {
             }
             cursor = continuation.clone();
         }
-        items.truncate(limit);
         Ok((items, continuation))
     }
 
-    pub fn follow(&self, target: &str, follow: bool) -> Result<()> {
+    pub fn follow(&self, target: &str, follow: bool) -> Result<FollowOutcome> {
+        numeric_id(target, "user ID")?;
         let me = self.me()?;
         let id = item_id(&me)?;
-        if follow {
+        let response = if follow {
             self.change(
                 Method::POST,
                 &format!("users/{id}/following"),
                 Some(json!({"target_user_id": target})),
-            )?;
+            )?
         } else {
             self.change(
                 Method::DELETE,
                 &format!("users/{id}/following/{target}"),
                 None,
-            )?;
+            )?
+        };
+        if response["data"]["pending_follow"] == true {
+            return if follow {
+                Ok(FollowOutcome::Pending)
+            } else {
+                Err(Error::api(
+                    "Twitter API still reports a pending follow request",
+                ))
+            };
         }
-        Ok(())
+        confirm_write(&response, "following", follow)?;
+        Ok(FollowOutcome::Complete)
     }
 
     pub fn act(&self, action: Action, tweet: &str) -> Result<()> {
         numeric_id(tweet, "tweet ID")?;
-        if let Action::Delete = action {
-            self.change(Method::DELETE, &format!("tweets/{tweet}"), None)?;
-            return Ok(());
-        }
+        let (collection, field, add) = match action {
+            Action::Like => ("likes", "liked", true),
+            Action::Unlike => ("likes", "liked", false),
+            Action::Repost => ("retweets", "retweeted", true),
+            Action::Unrepost => ("retweets", "retweeted", false),
+            Action::Bookmark => ("bookmarks", "bookmarked", true),
+            Action::Unbookmark => ("bookmarks", "bookmarked", false),
+            Action::Delete => {
+                let response = self.change(Method::DELETE, &format!("tweets/{tweet}"), None)?;
+                return confirm_write(&response, "deleted", true);
+            }
+        };
         let me = self.me()?;
         let id = item_id(&me)?;
-        let (collection, add) = match action {
-            Action::Like => ("likes", true),
-            Action::Unlike => ("likes", false),
-            Action::Repost => ("retweets", true),
-            Action::Unrepost => ("retweets", false),
-            Action::Bookmark => ("bookmarks", true),
-            Action::Unbookmark => ("bookmarks", false),
-            Action::Delete => return Ok(()),
-        };
         let path = format!("users/{id}/{collection}");
-        if add {
-            self.change(Method::POST, &path, Some(json!({"tweet_id": tweet})))?;
+        let response = if add {
+            self.change(Method::POST, &path, Some(json!({"tweet_id": tweet})))?
         } else {
-            self.change(Method::DELETE, &format!("{path}/{tweet}"), None)?;
-        }
-        Ok(())
+            self.change(Method::DELETE, &format!("{path}/{tweet}"), None)?
+        };
+        confirm_write(&response, field, add)
     }
 
     pub fn create_post(
@@ -533,22 +708,33 @@ impl<'a> XClient<'a> {
                 .multipart(form)
                 .send()
                 .map_err(media_error_from_request)?;
-            decode(response).map_err(media_error)?;
+            decode_write(response).map_err(media_error)?;
             remaining -= size as u64;
             segment += 1;
         }
-        let mut status = self
+        let finalized = self
             .change(Method::POST, &format!("{path}/finalize"), None)
             .map_err(media_error)?;
+        confirm_media_id(&finalized, id)?;
+        if finalized["data"]["processing_info"].is_null() {
+            return Ok(id.to_owned());
+        }
+        let mut status = finalized;
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let info = &status["data"]["processing_info"];
             match info["state"].as_str() {
-                None | Some("succeeded") => return Ok(id.to_owned()),
+                Some("succeeded") => return Ok(id.to_owned()),
                 Some("failed") => {
                     return Err(Error::new("media_upload_error", "Media processing failed"));
                 }
-                Some(_) => {}
+                Some("pending" | "in_progress") => {}
+                _ => {
+                    return Err(Error::new(
+                        "media_upload_error",
+                        "Twitter API did not return a recognized media processing state",
+                    ));
+                }
             }
             let wait = Duration::from_secs(info["check_after_secs"].as_u64().unwrap_or(3).max(1));
             if wait >= deadline.saturating_duration_since(Instant::now()) {
@@ -564,8 +750,20 @@ impl<'a> XClient<'a> {
                 .query(&[("command", "STATUS"), ("media_id", id)])
                 .send()
                 .map_err(media_error_from_request)?;
-            status = decode(response).map_err(media_error)?;
+            status = decode_write(response).map_err(media_error)?;
+            confirm_media_id(&status, id)?;
         }
+    }
+}
+
+fn confirm_media_id(response: &Value, expected: &str) -> Result<()> {
+    if response["data"]["id"].as_str() == Some(expected) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            "media_upload_error",
+            "Twitter API did not confirm the media ID",
+        ))
     }
 }
 
@@ -589,7 +787,41 @@ pub(crate) struct MediaFile {
 }
 
 impl MediaFile {
+    pub fn validate_format(path: &Path, video: bool) -> Result<()> {
+        Self::format(path, video).map(|_| ())
+    }
+
+    fn format(path: &Path, video: bool) -> Result<(&'static str, &'static str)> {
+        let suffix = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let format = match (video, suffix.as_str()) {
+            (true, "mp4") => ("video/mp4", "tweet_video"),
+            (true, "mov") => ("video/quicktime", "tweet_video"),
+            (true, "webm") => ("video/webm", "tweet_video"),
+            (false, "jpg" | "jpeg" | "jpe") => ("image/jpeg", "tweet_image"),
+            (false, "png") => ("image/png", "tweet_image"),
+            (false, "gif") => ("image/gif", "tweet_gif"),
+            (false, "webp") => ("image/webp", "tweet_image"),
+            _ => {
+                let (kind, supported) = if video {
+                    ("video", "mp4, mov, webm")
+                } else {
+                    ("image", "jpeg, png, gif, webp")
+                };
+                return Err(Error::usage(format!(
+                    "Unsupported {kind} format for --{kind} {} (supported: {supported})",
+                    path.display()
+                )));
+            }
+        };
+        Ok(format)
+    }
+
     pub fn open(path: &Path, video: bool) -> Result<Self> {
+        let (mime, category) = Self::format(path, video)?;
         let invalid = |message: String| Error::new("media_upload_error", message);
         let file =
             File::open(path).map_err(|_| invalid(format!("File not found: {}", path.display())))?;
@@ -600,26 +832,6 @@ impl MediaFile {
                 path.display()
             )));
         }
-        let suffix = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let (mime, category) = match (video, suffix.as_str()) {
-            (true, "mp4") => ("video/mp4", "tweet_video"),
-            (true, "mov") => ("video/quicktime", "tweet_video"),
-            (true, "webm") => ("video/webm", "tweet_video"),
-            (false, "jpg" | "jpeg") => ("image/jpeg", "tweet_image"),
-            (false, "png") => ("image/png", "tweet_image"),
-            (false, "gif") => ("image/gif", "tweet_gif"),
-            (false, "webp") => ("image/webp", "tweet_image"),
-            _ => {
-                return Err(invalid(format!(
-                    "Unsupported media format: {}",
-                    path.display()
-                )));
-            }
-        };
         let max_mb = if video { 512 } else { 5 };
         if metadata.len() > max_mb * 1024 * 1024 {
             return Err(invalid(format!(

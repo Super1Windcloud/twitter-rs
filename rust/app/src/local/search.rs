@@ -20,8 +20,10 @@ pub(crate) fn build_search_query(options: SearchOptions<'_>) -> Result<String, S
     if lang.as_deref().is_some_and(|lang| !valid_language(lang)) {
         return Err("--lang must be an ISO language code like en or zh-cn".into());
     }
-    let since = date("--since", options.since)?;
-    let until = date("--until", options.until)?;
+    parse_search_date("--since", options.since)?;
+    parse_search_date("--until", options.until)?;
+    let since = non_empty(options.since);
+    let until = non_empty(options.until);
     if since.zip(until).is_some_and(|(since, until)| since > until) {
         return Err("--since must be on or before --until".into());
     }
@@ -81,7 +83,10 @@ fn valid_language(lang: &str) -> bool {
             .all(|b| b.is_ascii_alphabetic() || *b == b'-')
 }
 
-fn date<'a>(flag: &str, value: Option<&'a str>) -> Result<Option<&'a str>, String> {
+pub(crate) fn parse_search_date(
+    flag: &str,
+    value: Option<&str>,
+) -> Result<Option<NaiveDate>, String> {
     let Some(value) = non_empty(value) else {
         return Ok(None);
     };
@@ -104,12 +109,21 @@ fn date<'a>(flag: &str, value: Option<&'a str>) -> Result<Option<&'a str>, Strin
         [_, _, _, _, _, _, _, _] => NaiveDate::parse_from_str(value, "%Y%m%d"),
         _ => return Err(invalid()),
     };
-    parsed.map(|_| Some(value)).map_err(|_| invalid())
+    parsed.map(Some).map_err(|_| invalid())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchOptions, build_search_query};
+    use super::{SearchOptions, build_search_query, parse_search_date};
+
+    #[test]
+    fn parses_search_dates_for_rfc3339_query_parameters() {
+        assert_eq!(parse_search_date("--since", Some("   ")), Ok(None));
+        for input in ["20260401", "2026-W14-3", " 2026-04-01 "] {
+            let date = parse_search_date("--since", Some(input)).unwrap().unwrap();
+            assert_eq!(date.to_string(), "2026-04-01");
+        }
+    }
 
     #[test]
     fn orders_search_operators_and_supports_unicode_text() {

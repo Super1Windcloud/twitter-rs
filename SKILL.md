@@ -22,4 +22,4 @@ Use `twitter <command> --help` to discover flags. Install from this checkout wit
 
 Use post, reply, quote, delete, article-publish, follow, like, retweet and bookmark when the user has authorized the action. `delete` normally prompts for confirmation. `article-publish FILE --title TITLE --draft` creates a draft. Media arguments are `--image FILE` and `--video FILE`.
 
-Provide OAuth authorization through `TWITTER_API_TOKEN` in the execution environment. Keep credential values out of chat, process arguments, files and logs. Local `twitter doctor --json` reports credential presence. See [README.md](README.md) for supported scopes and read-only web compatibility for feed and news.
+Provide OAuth authorization through `TWITTER_API_TOKEN` in the execution environment. Keep credential values out of chat, process arguments, files and logs. Local `twitter doctor --json` reports credential presence. See [README.md](README.md) for supported scopes and the commands with read-only web compatibility.

@@ -5,14 +5,15 @@ mod search;
 mod time;
 mod tweet;
 
-use std::{env, fs, path::PathBuf};
+use std::{borrow::Cow, env, fs, path::PathBuf, sync::LazyLock};
 
-use serde_yaml_ng::Value;
+use regex::Regex;
+use serde_json::Value;
 
 pub(crate) use self::cache::{
     cache_directory, resolve_cached_tweet, save_tweet_cache, write_owner_only,
 };
-pub(crate) use self::search::{SearchOptions, build_search_query};
+pub(crate) use self::search::{SearchOptions, build_search_query, parse_search_date};
 pub(crate) use self::time::{TimeStyle, format_iso8601, format_local_time, format_time};
 pub(crate) use self::tweet::{
     filter_since, filter_tweets, load_tweets_from_json, normalize_tweet_id,
@@ -134,12 +135,15 @@ impl Config {
     }
 
     fn from_yaml(raw: &str) -> Self {
-        let Ok(mut root) = serde_yaml_ng::from_str::<Value>(raw) else {
+        // Select legacy implicit scalar types without converting explicitly quoted strings.
+        let options = serde_saphyr::options! {
+            legacy_octal_numbers: true,
+            duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+            reject_unsupported_tags: true,
+        };
+        let Ok(root) = serde_saphyr::from_str_with_options::<Value>(raw, options) else {
             return Self::default();
         };
-        if root.apply_merge().is_err() {
-            return Self::default();
-        }
         let mut config = Self::default();
         config.fetch_count = yaml_count(&root["fetch"]["count"], config.fetch_count, 1);
         config.time_style = root["display"]["time"]
@@ -155,9 +159,9 @@ impl Config {
         };
         config.filter.top_n = yaml_count(&filter["topN"], config.filter.top_n, 1);
         config.filter.min_score = yaml_float(&filter["minScore"], config.filter.min_score);
-        config.filter.exclude_retweets = yaml_truthy(&filter["excludeRetweets"]);
+        config.filter.exclude_retweets = truthy(&filter["excludeRetweets"]);
         config.filter.languages = filter["lang"]
-            .as_sequence()
+            .as_array()
             .into_iter()
             .flatten()
             .map(yaml_text)
@@ -191,7 +195,7 @@ fn yaml_count(value: &Value, default: usize, minimum: usize) -> usize {
         .or_else(|| value.as_u64().map(|n| i64::try_from(n).unwrap_or(i64::MAX)))
         .or_else(|| value.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
         .or_else(|| value.as_bool().map(i64::from))
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()));
+        .or_else(|| number_text(value.as_str()?)?.parse().ok());
     count.map_or(default, |n| match usize::try_from(n) {
         Ok(n) => n.max(minimum),
         Err(_) if n < 0 => minimum,
@@ -203,20 +207,63 @@ fn yaml_float(value: &Value, default: f64) -> f64 {
     value
         .as_f64()
         .or_else(|| value.as_bool().map(|flag| f64::from(u8::from(flag))))
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+        .or_else(|| number_text(value.as_str()?)?.parse().ok())
         .filter(|n| n.is_finite())
         .unwrap_or(default)
 }
 
-fn yaml_truthy(value: &Value) -> bool {
+fn number_text(raw: &str) -> Option<Cow<'_, str>> {
+    let raw = raw.trim();
+    if raw.is_ascii() && !raw.contains('_') {
+        return Some(Cow::Borrowed(raw));
+    }
+
+    let ascii: String = raw
+        .chars()
+        .map(|ch| decimal_digit(ch).unwrap_or(ch))
+        .collect();
+    let bytes = ascii.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'_'
+            && (index == 0
+                || !bytes[index - 1].is_ascii_digit()
+                || !bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+        {
+            return None;
+        }
+    }
+    Some(Cow::Owned(ascii.replace('_', "")))
+}
+
+fn decimal_digit(ch: char) -> Option<char> {
+    static DECIMAL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A\p{Nd}\z").expect("valid decimal digit regex"));
+
+    let is_decimal = |ch: char| {
+        let mut buf = [0; 4];
+        DECIMAL.is_match(ch.encode_utf8(&mut buf))
+    };
+    if ch.is_ascii() || !is_decimal(ch) {
+        return None;
+    }
+
+    // Unicode decimal digits come in consecutive zero-to-nine sets.
+    let value = u32::from(ch);
+    let mut first = value;
+    while char::from_u32(first - 1).is_some_and(is_decimal) {
+        first -= 1;
+    }
+    char::from_digit((value - first) % 10, 10)
+}
+
+fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(flag) => *flag,
         Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
         Value::String(s) => !s.is_empty(),
-        Value::Sequence(items) => !items.is_empty(),
-        Value::Mapping(items) => !items.is_empty(),
-        Value::Tagged(tag) => yaml_truthy(&tag.value),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(items) => !items.is_empty(),
     }
 }
 
@@ -266,5 +313,23 @@ mod tests {
         let config = Config::from_yaml("fetch: {count: 25}\nfilter:\n  lang:\n    - en\n    - zh");
         assert_eq!(config.fetch_count, 25);
         assert_eq!(config.filter.languages, ["en", "zh"]);
+    }
+
+    #[test]
+    fn keeps_legacy_scalar_types_and_merge_precedence() {
+        for value in ["off", "OFF", "no", "false", "0", "null"] {
+            let yaml = format!("filter: {{excludeRetweets: {value}}}");
+            assert!(!Config::from_yaml(&yaml).filter.exclude_retweets, "{value}");
+        }
+        for value in ["'off'", "\"false\"", "'0'", "yes", "on"] {
+            let yaml = format!("filter: {{excludeRetweets: {value}}}");
+            assert!(Config::from_yaml(&yaml).filter.exclude_retweets, "{value}");
+        }
+        let parsed = Config::from_yaml(
+            "defaults: &defaults {excludeRetweets: off, topN: 010}\n\
+             filter: {<<: *defaults, excludeRetweets: 'off', excludeRetweets: no}",
+        );
+        assert_eq!(parsed.filter.top_n, 8);
+        assert!(!parsed.filter.exclude_retweets);
     }
 }

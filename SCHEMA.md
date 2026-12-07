@@ -27,13 +27,14 @@ error:
 - `--yaml` and `--json` both use this envelope
 - non-TTY stdout defaults to YAML
 - tweet and user lists are returned under `data`
-- timeline-style list commands (`feed`, `bookmarks`, `list`, `tweet`) may also return `pagination.nextCursor`
+- timeline-style list commands (`feed`, `bookmarks`, `favorites`, `list`, `tweet`) may also return `pagination.nextCursor`
 - `article` returns a single tweet object under `data`
 - `news` returns a list of story objects (`rank`, `title`, `name`, `category`, `context`, `query`, `url`, `post_count`, `trend_id`, `is_ai_trend`, `type`) under `data`. The story source depends on the authentication mode.
 - `doctor` returns `data.checks` (metadata only — never emits cookies or tokens)
 - `status` returns `data.authenticated` plus `data.user`
 - `whoami` returns `data.user`
 - write commands (`post`, `reply`, `quote`, `article-publish`, etc.) also support explicit `--json` / `--yaml`
+- a follow request awaiting account approval returns `data.pendingFollow: true`
 
 ## Tweet & Media Fields
 

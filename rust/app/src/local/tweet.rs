@@ -1,9 +1,12 @@
+use std::fmt::Write as _;
 use std::{fs, io::ErrorKind, path::Path};
 
 use chrono::{DateTime, NaiveDate};
 use serde_json::{Value, json};
 
-use super::{FilterConfig, FilterMode, Weights, format_iso8601, format_local_time, time};
+use super::{
+    FilterConfig, FilterMode, Weights, format_iso8601, format_local_time, number_text, time, truthy,
+};
 
 pub(crate) fn normalize_tweet_id(value: &str) -> Result<String, String> {
     let raw = value.trim();
@@ -126,18 +129,18 @@ fn parse_tweets(raw: &str) -> Result<Vec<Value>, String> {
 }
 
 fn twt_from_export(tweet: &Value) -> Result<Value, String> {
-    let author = &tweet["author"];
-    let metrics = &tweet["metrics"];
+    let author = import_mapping(&tweet["author"], "author")?;
+    let metrics = import_mapping(&tweet["metrics"], "metrics")?;
     let get_text = |key: &str| required_text(&tweet[key]);
     let created = get_text("createdAt");
-    let media: Vec<Value> = tweet["media"]
+    let media: Vec<Value> = import_iterable(&tweet["media"], "media")?
         .as_array()
         .into_iter()
         .flatten()
         .filter(|item| item.is_object())
         .map(media_from_export)
         .collect();
-    let urls: Vec<String> = match &tweet["urls"] {
+    let urls: Vec<String> = match import_iterable(&tweet["urls"], "urls")? {
         Value::Array(items) => items.iter().map(text).collect(),
         Value::String(chars) => chars.chars().map(|char| char.to_string()).collect(),
         Value::Object(map) => map.keys().cloned().collect(),
@@ -201,17 +204,34 @@ fn twt_from_export(tweet: &Value) -> Result<Value, String> {
     }
     let quote = &tweet["quotedTweet"];
     if quote.is_object() {
+        let author = import_mapping(&quote["author"], "quotedTweet.author")?;
         result["quotedTweet"] = json!({
             "id": required_text(&quote["id"]),
             "text": required_text(&quote["text"]),
             "author": {
-                "screenName": required_text(&quote["author"]["screenName"]),
-                "name": required_text(&quote["author"]["name"]),
+                "screenName": required_text(&author["screenName"]),
+                "name": required_text(&author["name"]),
             },
             "possiblySensitive": truthy(&quote["possiblySensitive"]),
         });
     }
     Ok(result)
+}
+
+fn import_mapping<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
+    if !truthy(value) || value.is_object() {
+        Ok(value)
+    } else {
+        Err(format!("Tweet {key} must be an object"))
+    }
+}
+
+fn import_iterable<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
+    if !truthy(value) || value.is_array() || value.is_string() || value.is_object() {
+        Ok(value)
+    } else {
+        Err(format!("Tweet {key} must be a list, string, or object"))
+    }
 }
 
 fn media_from_export(item: &Value) -> Value {
@@ -235,25 +255,64 @@ fn media_from_export(item: &Value) -> Value {
     media
 }
 
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
-}
-
 fn text(value: &Value) -> String {
     match value {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
         Value::String(s) => s.clone(),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(items) => {
+            let fields = items
+                .iter()
+                .map(|(key, value)| format!("{}: {}", quote(key), repr(value)));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(", "))
+        }
         _ => value.to_string(),
     }
+}
+
+fn repr(value: &Value) -> String {
+    match value {
+        Value::String(s) => quote(s),
+        _ => text(value),
+    }
+}
+
+fn quote(value: &str) -> String {
+    let delimiter = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut repr = String::with_capacity(value.len() + 2);
+    repr.push(delimiter);
+    for ch in value.chars() {
+        match ch {
+            '\\' => repr.push_str("\\\\"),
+            '\n' => repr.push_str("\\n"),
+            '\r' => repr.push_str("\\r"),
+            '\t' => repr.push_str("\\t"),
+            ch if ch == delimiter => {
+                repr.push('\\');
+                repr.push(ch);
+            }
+            ch if ch.is_control() || (ch != ' ' && ch.is_whitespace()) => {
+                let code = u32::from(ch);
+                if code <= 0xff {
+                    let _ = write!(repr, "\\x{code:02x}");
+                } else {
+                    let _ = write!(repr, "\\u{code:04x}");
+                }
+            }
+            ch => repr.push(ch),
+        }
+    }
+    repr.push(delimiter);
+    repr
 }
 
 fn optional_text(value: &Value) -> Option<String> {
@@ -292,12 +351,14 @@ fn integer(value: &Value) -> Option<Value> {
                 None
             }
         }),
-        Value::String(s) => s
-            .trim()
-            .parse::<i64>()
-            .map(|number| json!(number))
-            .or_else(|_| s.trim().parse::<u64>().map(|number| json!(number)))
-            .ok(),
+        Value::String(s) => {
+            let digits = number_text(s)?;
+            digits
+                .parse::<i64>()
+                .map(|number| json!(number))
+                .or_else(|_| digits.parse::<u64>().map(|number| json!(number)))
+                .ok()
+        }
         _ => None,
     }
 }
@@ -306,7 +367,7 @@ fn float(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_bool().map(|flag| f64::from(u8::from(flag))))
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+        .or_else(|| number_text(value.as_str()?)?.parse().ok())
         .filter(|n| n.is_finite())
 }
 
@@ -334,6 +395,43 @@ mod tests {
         assert_eq!(tweet["score"], Value::Null);
         assert!(parse_tweets("{}").unwrap_err().contains("must be a list"));
         assert!(parse_tweets(r#"[{"metrics":{"likes":"many"}}]"#).is_err());
+    }
+
+    #[test]
+    fn imports_decimal_numeric_strings_and_rejects_wrong_container_types() {
+        let tweets = parse_tweets(
+            r#"[{"metrics":{"likes":"١_０00","views":"-1_200"},"score":"1_00.5"},
+                {"author":[],"metrics":false,"media":0,"urls":null}]"#,
+        )
+        .unwrap();
+        assert_eq!(tweets[0]["metrics"]["likes"], 1000);
+        assert_eq!(tweets[0]["metrics"]["views"], -1200);
+        assert_eq!(tweets[0]["score"], 100.5);
+        for input in [
+            r#"[{"metrics":{"likes":"1__00"}}]"#,
+            r#"[{"metrics":{"likes":"_100"}}]"#,
+            r#"[{"author":"name"}]"#,
+            r#"[{"metrics":[1]}]"#,
+            r#"[{"media":1}]"#,
+            r#"[{"urls":true}]"#,
+            r#"[{"quotedTweet":{"author":"name"}}]"#,
+        ] {
+            assert!(parse_tweets(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn imports_nested_string_coercions() {
+        let tweets = parse_tweets(
+            r#"[{"text":{"quoted":"don't","items":[true,null,"a\nb"]},
+                "articleTitle":["say \"yes\"",false]}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tweets[0]["text"],
+            r#"{'quoted': "don't", 'items': [True, None, 'a\nb']}"#
+        );
+        assert_eq!(tweets[0]["articleTitle"], r#"['say "yes"', False]"#);
     }
 
     #[test]

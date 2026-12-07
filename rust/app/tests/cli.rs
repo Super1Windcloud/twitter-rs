@@ -104,6 +104,56 @@ fn delete_confirmation_accepts_decline_without_authentication() {
     child.stdin.take().unwrap().write_all(b"n\n").unwrap();
     let result = child.wait_with_output().unwrap();
     assert_eq!(result.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&result.stderr).contains("Are you sure"));
-    assert!(String::from_utf8_lossy(&result.stdout).contains("Aborted!"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Are you sure"));
+    assert_eq!(String::from_utf8_lossy(&result.stderr).trim(), "Aborted!");
+}
+
+#[test]
+fn human_feed_keeps_fields_on_stderr_and_cleans_control_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = json!([{
+        "id": "51",
+        "author": {"screenName":"fixture", "verified":true},
+        "text":"body", "createdAt":"date\u{001B}",
+        "isRetweet":true, "retweetedBy":"reposter",
+        "media":[{"type":"photo","url":"https://example.com/example.png"}],
+        "metrics":{"views":123456},
+        "quotedTweet":{"author":{"screenName":"quoted"},"text":"quoted body"},
+        "score":3.5,
+    }]);
+    fs::write(dir.path().join("input.json"), input.to_string()).unwrap();
+    let result = twitter(dir.path())
+        .env("OUTPUT", "rich")
+        .args(["feed", "--input", "input.json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(result.stdout.is_empty());
+    let rendered = String::from_utf8(result.stderr).unwrap();
+    for matching in ["@fixture ✓", "@reposter", "📷", "quoted body", "Score 3.5"] {
+        assert!(rendered.contains(matching), "{rendered} missing {matching}");
+    }
+    assert!(!rendered.contains('\u{001B}'));
+}
+
+#[test]
+fn doctor_recognizes_explicit_web_credentials_without_printing_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = twitter(dir.path())
+        .env("TWITTER_AUTH_TOKEN", "fixture-private-session")
+        .env("TWITTER_CT0", "fixture-private-csrf")
+        .env("TWITTER_WEB_BEARER_TOKEN", "fixture-private-bearer")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let raw = String::from_utf8(result.stdout).unwrap();
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    let checks = report["data"]["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["category"] == "auth" && check["status"] == "pass")
+    );
+    assert!(!raw.contains("fixture-private"));
 }

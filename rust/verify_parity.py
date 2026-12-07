@@ -75,6 +75,7 @@ class Case:
     writes_export: bool = False
     error_prefix: str | None = None
     stderr_contains: str | None = None
+    stdin: str | None = None
 
 
 def feed(*options: str) -> tuple[str, ...]:
@@ -127,6 +128,18 @@ def cases() -> tuple[Case, ...]:
             config="filter: {mode: topN, topN: 2, weights: {likes: 0, views_log: 1.5}}",
         ),
         Case(
+            "legacy plain YAML off keeps reposts",
+            feed("--json", "--filter"),
+            writes_cache=True,
+            config="filter: {mode: all, excludeRetweets: off}",
+        ),
+        Case(
+            "legacy quoted YAML off still excludes reposts",
+            feed("--json", "--filter"),
+            writes_cache=True,
+            config="filter: {mode: all, excludeRetweets: 'off'}",
+        ),
+        Case(
             "score cutoff config",
             feed("--json", "--filter"),
             writes_cache=True,
@@ -140,7 +153,22 @@ def cases() -> tuple[Case, ...]:
         ),
         Case("empty input array", feed("--json"), input_json="[]", writes_cache=True),
         Case("compact Unicode output", ("--compact", *feed()), stdout="json"),
+        Case("compact output wins over format flags", ("--compact", *feed("--json", "--yaml"))),
         Case("compact export without cache", ("-c", *feed("-o", EXPORT)), writes_export=True),
+        Case(
+            "human feed writes to stderr",
+            feed(),
+            output_env="rich",
+            stdout="empty",
+            stderr_contains="tweets",
+            writes_cache=True,
+        ),
+        Case(
+            "exported metrics accept Python decimal spellings",
+            feed("--json"),
+            input_json=json.dumps([{"id": "17", "metrics": {"likes": "１_000"}}]),
+            writes_cache=True,
+        ),
         Case("missing input", ("feed", "-i", "missing.json", "--json"), exit_code=1),
         Case("non-list input", feed("--json"), input_json="{}", exit_code=1),
         Case(
@@ -221,6 +249,21 @@ def cases() -> tuple[Case, ...]:
         Case(
             "invalid tweet ID for write action", ("like", "not-a-valid-id", "--json"), exit_code=1
         ),
+        Case(
+            "unsupported media is a usage error",
+            ("post", "test", "--image", FIXTURE, "--json"),
+            exit_code=2,
+            stdout="empty",
+            stderr_contains="Unsupported image format for --image",
+        ),
+        Case(
+            "declined delete preserves prompt and abort streams",
+            ("delete", "17", "--json"),
+            exit_code=1,
+            stdout="delete_prompt",
+            stderr_contains="Aborted!",
+            stdin="n\n",
+        ),
     )
 
 
@@ -266,7 +309,8 @@ def observe(binary: Path, case: Case) -> dict[str, object]:
             [str(binary), *case.args],
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if case.stdin is None else None,
+            input=case.stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",
@@ -284,6 +328,9 @@ def observe(binary: Path, case: Case) -> dict[str, object]:
         if case.stdout == "empty":
             assert not proc.stdout.strip(), f"expected no stdout, got {proc.stdout[:300]!r}"
             payload = None
+        elif case.stdout == "delete_prompt":
+            payload = proc.stdout.strip()
+            assert payload == "Are you sure you want to delete this tweet? [y/N]:"
         else:
             load = yaml.safe_load if case.stdout == "yaml" else json.loads
             payload = load(proc.stdout)

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{
     args::OutputArgs,
     error::{Error, Result},
-    local::{TimeStyle, format_time},
+    local::{TimeStyle, format_local_time, format_time},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,9 +91,9 @@ impl Mode {
         if self != Self::Human {
             return self.success(data, None);
         }
-        line(title)?;
+        human_line(title)?;
         if let Some(url) = data["url"].as_str() {
-            line(url)?;
+            human_line(url)?;
         }
         Ok(())
     }
@@ -105,7 +105,15 @@ pub(crate) fn save_text(path: &Path, text: &str) -> Result<()> {
 }
 
 pub(crate) fn line(value: &str) -> Result<()> {
-    match writeln!(io::stdout().lock(), "{value}") {
+    write_line(io::stdout().lock(), value)
+}
+
+pub(crate) fn human_line(value: &str) -> Result<()> {
+    write_line(io::stderr().lock(), &terminal(value))
+}
+
+fn write_line(mut stream: impl Write, value: &str) -> Result<()> {
+    match writeln!(stream, "{value}") {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(Error::api(format!("Could not write output: {err}"))),
@@ -162,32 +170,149 @@ pub(crate) fn table_posts(
     time_style: TimeStyle,
     hint: bool,
 ) -> Result<()> {
-    line(&format!("{title} — {} tweets", tweets.len()))?;
+    human_line(&format!("{title} — {} tweets", tweets.len()))?;
     if tweets.is_empty() {
-        return line("No tweets to display.");
+        return human_line("No tweets to display.");
     }
     for (index, tweet) in tweets.iter().enumerate() {
-        let author = terminal(text(&tweet["author"], "screenName"));
-        let timestamp = format_time(text(tweet, "createdAt"), time_style);
-        let body = terminal(text(tweet, "text"));
-        let shown = if full || body.chars().count() <= 140 {
-            body
+        let author = text(&tweet["author"], "screenName");
+        let verified = if tweet["author"]["verified"] == true {
+            " ✓"
         } else {
-            format!("{}…", body.chars().take(139).collect::<String>())
+            ""
         };
+        let timestamp = format_time(text(tweet, "createdAt"), time_style);
         let metrics = &tweet["metrics"];
-        line(&format!(
-            "{:>3}  @{author}  {timestamp}  ♥ {}  ↻ {}  ↩ {}",
+        human_line(&format!(
+            "{:>3}  @{author}{verified}  {timestamp}  ♥ {}  ↻ {}  ↩ {}  👁 {}",
             index + 1,
             metrics["likes"],
             metrics["retweets"],
-            metrics["replies"]
+            metrics["replies"],
+            metrics["views"],
         ))?;
-        line(&shown)?;
-        line(&format!("https://x.com/i/status/{}", text(tweet, "id")))?;
+        if tweet["isRetweet"] == true
+            && let Some(by) = tweet["retweetedBy"].as_str()
+        {
+            human_line(&format!("🔄 @{by}"))?;
+        }
+        let body = text(tweet, "text").replace('\n', " ");
+        let mut shown = truncate_text(body.trim(), full, 120);
+        if let Some(media) = tweet["media"].as_array() {
+            for item in media {
+                shown.push(' ');
+                shown.push_str(media_icon(item));
+            }
+        }
+        human_line(&shown)?;
+        if let Some(quote) = tweet["quotedTweet"].as_object() {
+            let quote_body = quote
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .replace('\n', " ");
+            let quote_author = quote
+                .get("author")
+                .map_or("", |author| text(author, "screenName"));
+            human_line(&format!(
+                "┌ @{quote_author}: {}",
+                truncate_text(&quote_body, full, 60)
+            ))?;
+        }
+        if let Some(score) = tweet["score"].as_f64() {
+            human_line(&format!("Score {score:.1}"))?;
+        }
+        human_line(&format!(
+            "https://x.com/{author}/status/{}",
+            text(tweet, "id")
+        ))?;
     }
     if hint {
-        line("Use `twitter show <N>` to view a tweet from this list.")?;
+        human_line("Use `twitter show <N>` to view a tweet from this list.")?;
+    }
+    Ok(())
+}
+
+fn truncate_text(text: &str, full: bool, limit: usize) -> String {
+    if full || text.chars().count() <= limit {
+        text.to_owned()
+    } else {
+        format!("{}...", text.chars().take(limit - 3).collect::<String>())
+    }
+}
+
+fn media_icon(media: &Value) -> &'static str {
+    match text(media, "type") {
+        "photo" => "📷",
+        "video" => "📹",
+        _ => "🎞️",
+    }
+}
+
+pub(crate) fn thread(posts: &[Value], focused: bool, full: bool, time: TimeStyle) -> Result<()> {
+    if !focused {
+        return table_posts(posts, "💬 Replies", full, time, false);
+    }
+    let Some((post, replies)) = posts.split_first() else {
+        return Ok(());
+    };
+    let author = &post["author"];
+    let handle = text(author, "screenName");
+    let verified = if author["verified"] == true {
+        " ✓"
+    } else {
+        ""
+    };
+    human_line(&format!("@{handle}{verified} ({})", text(author, "name")))?;
+    if post["isRetweet"] == true
+        && let Some(by) = post["retweetedBy"].as_str()
+    {
+        human_line(&format!("🔄 Retweeted by @{by}"))?;
+    }
+    human_line(text(post, "text"))?;
+    if let Some(media) = post["media"].as_array() {
+        for item in media {
+            human_line(&format!(
+                "{} {}: {}",
+                media_icon(item),
+                text(item, "type"),
+                text(item, "url")
+            ))?;
+        }
+    }
+    if let Some(urls) = post["urls"].as_array() {
+        for url in urls.iter().filter_map(Value::as_str) {
+            human_line(&format!("🔗 {url}"))?;
+        }
+    }
+    let quote = &post["quotedTweet"];
+    if quote.is_object() {
+        human_line(&format!(
+            "┌── Quoted @{} ──",
+            text(&quote["author"], "screenName")
+        ))?;
+        human_line(text(quote, "text"))?;
+    }
+    let metrics = &post["metrics"];
+    human_line(&format!(
+        "♥ {}  ↻ {}  ↩ {}  🔖 {}  👁 {}",
+        metrics["likes"],
+        metrics["retweets"],
+        metrics["replies"],
+        metrics["bookmarks"],
+        metrics["views"]
+    ))?;
+    let stamp = text(post, "createdAt");
+    let mut time_text = format_time(stamp, time);
+    if time == TimeStyle::Relative {
+        time_text = format!("{} ({time_text})", format_local_time(stamp));
+    }
+    human_line(&format!(
+        "🕐 {time_text} · https://x.com/{handle}/status/{}",
+        text(post, "id")
+    ))?;
+    if !replies.is_empty() {
+        table_posts(replies, "💬 Replies", full, time, false)?;
     }
     Ok(())
 }
@@ -195,7 +320,7 @@ pub(crate) fn table_posts(
 pub(crate) fn user_line(user: &Value) -> Result<()> {
     let name = terminal(text(user, "name"));
     let handle = terminal(text(user, "screenName"));
-    line(&format!(
+    human_line(&format!(
         "{name} (@{handle}) — {} followers, {} following",
         user["followers"], user["following"]
     ))
@@ -205,12 +330,12 @@ pub(crate) fn show_user(user: &Value) -> Result<()> {
     user_line(user)?;
     let bio = terminal(text(user, "bio"));
     if !bio.is_empty() {
-        line(&bio)?;
+        human_line(&bio)?;
     }
     for key in ["location", "url"] {
         let value = terminal(text(user, key));
         if !value.is_empty() {
-            line(&value)?;
+            human_line(&value)?;
         }
     }
     Ok(())
@@ -220,7 +345,7 @@ pub(crate) fn detail_users(mode: Mode, users: Vec<Value>, title: &str) -> Result
     if mode != Mode::Human {
         return mode.success(Value::Array(users), None);
     }
-    line(&format!("{title} — {}", users.len()))?;
+    human_line(&format!("{title} — {}", users.len()))?;
     for user in &users {
         user_line(user)?;
     }
