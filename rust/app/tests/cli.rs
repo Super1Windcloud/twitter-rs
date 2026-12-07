@@ -250,6 +250,39 @@ fn doctor_recognizes_explicit_web_credentials_without_printing_them() {
 }
 
 #[test]
+fn doctor_loads_saved_web_credentials_without_printing_them() {
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join(".twitter-cli");
+    fs::create_dir(&directory).unwrap();
+    let config = directory.join("web-session.json");
+    fs::write(&config, r#"{"cookie":"auth_token=fixture-private-auth; ct0=fixture-private-csrf","bearer":"fixture-private-key"}"#).unwrap();
+
+    let result = tweetctl(home.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(output.contains("Credentials present (web-session.json)"));
+    assert!(!output.contains("fixture-private"));
+
+    fs::write(&config, "{invalid fixture-private}").unwrap();
+    let from_env = tweetctl(home.path())
+        .env(
+            "TWITTER_COOKIE_STRING",
+            "auth_token=fixture-private-auth; ct0=fixture-private-csrf",
+        )
+        .env("TWITTER_WEB_BEARER_TOKEN", "fixture-private-key")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(from_env.status.success());
+    let output = String::from_utf8(from_env.stdout).unwrap();
+    assert!(output.contains("Credentials present (explicit X web session)"));
+    assert!(!output.contains("fixture-private"));
+}
+
+#[test]
 fn interactive_feed_requires_a_terminal_and_accepts_no_structured_output_flag() {
     let dir = tempfile::tempdir().unwrap();
     for (args, message) in [

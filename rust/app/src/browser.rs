@@ -24,6 +24,7 @@ use crate::{
     error::{Error, Result},
     feed::{Loader, Options, Settings},
     local::{FilterConfig, RateLimit, TimeStyle},
+    web,
 };
 
 use self::state::{Action, Load, State};
@@ -199,7 +200,12 @@ fn action(event: Event, height: usize) -> Option<Action> {
 fn open_login(login: &mut Option<web_login::Session>) -> Result<()> {
     let session = match login {
         Some(session) => session,
-        None => login.insert(web_login::Session::start()?),
+        None => {
+            let path = web::session_path().ok_or_else(|| {
+                Error::api("Could not locate the home directory to save the X session.")
+            })?;
+            login.insert(web_login::Session::start(path)?)
+        }
     };
     // The URL is also shown in the TUI for environments without a browser launcher.
     let _ = open::that_detached(&session.url);

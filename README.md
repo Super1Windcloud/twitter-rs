@@ -17,7 +17,7 @@ From a checkout, run `cargo install --locked --path .` to install the local sour
 
 Set `TWITTER_API_TOKEN` to a user access token obtained through your X app's OAuth 2.0 authorization flow. Use the scopes required for the commands you run. For example, account lookups need user read access, posting needs `tweet.write`, and bookmark changes need `bookmark.write`. Use `tweetctl status --json` to verify account access and `tweetctl doctor --json` to check local configuration. [X authentication documentation](https://docs.x.com/fundamentals/authentication/overview)
 
-`feed`, `news`, `bookmarks`, `favorites`, `list`, `tweet`, `show`, and `article` support explicitly configured X web credentials when `TWITTER_API_TOKEN` is unset. Provide the web bearer via `TWITTER_WEB_BEARER_TOKEN` and the session via `TWITTER_COOKIE_STRING` or `TWITTER_AUTH_TOKEN` with `TWITTER_CT0`. With OAuth, `feed` uses the reverse-chronological home timeline and `news` uses X News Search with the query `news` (override it with `TWITTER_NEWS_QUERY`). `--include-promoted` requires the X web feed. [Home timeline](https://docs.x.com/x-api/posts/timelines/quickstart/reverse-chron-quickstart.md) · [News Search](https://docs.x.com/x-api/news/search-news)
+`feed`, `news`, `bookmarks`, `favorites`, `list`, `tweet`, `show`, and `article` support X web credentials when `TWITTER_API_TOKEN` is unset. The CLI checks the web credential environment variables first, then `~/.twitter-cli/web-session.json`. For environment configuration, provide `TWITTER_WEB_BEARER_TOKEN` with either `TWITTER_COOKIE_STRING` or both `TWITTER_AUTH_TOKEN` and `TWITTER_CT0`. With OAuth, `feed` uses the reverse-chronological home timeline and `news` uses X News Search with the query `news` (override it with `TWITTER_NEWS_QUERY`). `--include-promoted` requires the X web feed. [Home timeline](https://docs.x.com/x-api/posts/timelines/quickstart/reverse-chron-quickstart.md) · [News Search](https://docs.x.com/x-api/news/search-news)
 
 Set `TWITTER_PROXY` to use an explicit HTTP or SOCKS5 proxy.
 
@@ -70,7 +70,7 @@ tweetctl feed --interactive --input exported.json
 
 Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
 
-Press `l` in an online timeline to open a local X web session setup page. Paste your session cookie containing `auth_token` and `ct0` and your X web bearer token. After submission, tweetctl switches to the web timeline and checks the session by loading the first page. The imported credentials last until you exit tweetctl.
+Press `l` in an online timeline to open a local X web session setup page. Paste your session cookie containing `auth_token` and `ct0` and your X web bearer token. Submitting saves the session to `~/.twitter-cli/web-session.json`, switches to the web timeline, and loads the first page. The file contains plaintext credentials with `0600` permissions on Unix. Press `l` again to replace an expired session.
 
 The interactive view requires a terminal. `--max` controls the requested batch size for online loading, and `--filter` applies to each loaded batch. With `--input`, browsing stays within the exported file.
 

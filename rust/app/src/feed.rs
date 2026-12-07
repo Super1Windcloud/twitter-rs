@@ -49,7 +49,7 @@ pub(crate) struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub(crate) fn connect(rate: &'a RateLimit, options: Options) -> Result<Self> {
         let backend = if client::token().is_none()
-            && let Some(web) = Web::from_env(rate)?
+            && let Some(web) = Web::configured(rate)?
         {
             Backend::Web(web)
         } else {

@@ -1,5 +1,7 @@
 //! Read-only compatibility for X web timelines, post detail, and Explore News.
 
+mod session;
+
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
@@ -24,6 +26,8 @@ use crate::{
     local::{RateLimit, cache_directory, write_owner_only},
     parser::{array, parse_bookmark_folders, parse_timeline, parse_tweet},
 };
+
+pub(crate) use session::{credential_source, session_path};
 
 const GRAPHQL_URL: &str = "https://x.com/i/api/graphql/";
 const PUBLIC_METADATA_URL: &str = "https://raw.githubusercontent.com/fa0311/twitter-openapi/refs/heads/main/src/config/placeholder.json";
@@ -243,9 +247,9 @@ pub(crate) struct Web<'a> {
 }
 
 impl<'a> Web<'a> {
-    pub(crate) fn from_env(rate: &'a RateLimit) -> Result<Option<Self>> {
-        Credentials::from_env()?
-            .map(|credentials| Self::with_credentials(rate, credentials))
+    pub(crate) fn configured(rate: &'a RateLimit) -> Result<Option<Self>> {
+        Credentials::configured()?
+            .map(|(credentials, _)| Self::with_credentials(rate, credentials))
             .transpose()
     }
 
@@ -487,10 +491,6 @@ impl<'a> Web<'a> {
             return Ok(value);
         }
     }
-}
-
-pub(crate) fn has_credentials() -> Result<bool> {
-    Ok(Credentials::from_env()?.is_some())
 }
 
 fn feed_operation(following: bool) -> Operation {

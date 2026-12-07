@@ -164,7 +164,7 @@ impl App {
         if client::token().is_some() {
             return Ok(None);
         }
-        web::Web::from_env(&self.config.rate_limit)
+        web::Web::configured(&self.config.rate_limit)
     }
 
     fn count(&self, value: Option<i64>) -> Result<usize> {
@@ -805,12 +805,9 @@ impl App {
                 "Credentials present (env:TWITTER_API_TOKEN)".to_owned(),
             )
         } else {
-            match web::has_credentials() {
-                Ok(true) => (
-                    "pass",
-                    "Credentials present (explicit X web session)".to_owned(),
-                ),
-                Ok(false) => (
+            match web::credential_source() {
+                Ok(Some(source)) => ("pass", format!("Credentials present ({source})")),
+                Ok(None) => (
                     "warning",
                     "Set TWITTER_API_TOKEN for X API access".to_owned(),
                 ),

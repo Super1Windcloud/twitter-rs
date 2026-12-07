@@ -1,5 +1,6 @@
 use std::{
     fmt::Write as _,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -24,7 +25,7 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn start() -> Result<Self> {
+    pub(super) fn start(session_file: PathBuf) -> Result<Self> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce)
             .map_err(|_| Error::api("Could not start secure web sign-in."))?;
@@ -43,7 +44,8 @@ impl Session {
         thread::Builder::new()
             .name("tweetctl-web-login".into())
             .spawn(move || {
-                let result = receive_session(server, &host, &origin, &path, cancelled);
+                let result =
+                    receive_session(server, &host, &origin, &path, &session_file, cancelled);
                 let _ = outgoing.send(result);
             })
             .map_err(|_| Error::api("Could not start the web sign-in worker."))?;
@@ -60,6 +62,7 @@ fn receive_session(
     host: &str,
     origin: &str,
     path: &str,
+    session_file: &Path,
     cancelled: Receiver<()>,
 ) -> Result<Credentials> {
     let deadline = Instant::now() + SESSION_TIMEOUT;
@@ -68,7 +71,7 @@ fn receive_session(
             .recv_timeout(Duration::from_millis(100))
             .map_err(|_| Error::api("Could not read the local web sign-in request."))?;
         if let Some(request) = request
-            && let Some(credentials) = handle(request, host, origin, path)
+            && let Some(credentials) = handle(request, host, origin, path, session_file)
         {
             return Ok(credentials);
         }
@@ -76,7 +79,13 @@ fn receive_session(
     Err(Error::api("Web sign-in expired. Press l to try again."))
 }
 
-fn handle(mut request: Request, host: &str, origin: &str, path: &str) -> Option<Credentials> {
+fn handle(
+    mut request: Request,
+    host: &str,
+    origin: &str,
+    path: &str,
+    session_file: &Path,
+) -> Option<Credentials> {
     if header(&request, "Host") != Some(host) || request.url() != path {
         respond(request, 404, "Page not found.".into());
         return None;
@@ -84,19 +93,22 @@ fn handle(mut request: Request, host: &str, origin: &str, path: &str) -> Option<
     match request.method() {
         Method::Get => respond(request, 200, PAGE.replace("<!--error-->", "")),
         Method::Post if header(&request, "Origin") == Some(origin) => {
+            let invalid =
+                "<p role=\"alert\">Check the cookie and bearer token, then submit again.</p>";
             if let Some(credentials) = read_form(&mut request) {
+                if credentials.save_at(session_file).is_err() {
+                    let message = "<p role=\"alert\">Could not save the X session. Check that ~/.twitter-cli is writable and submit again.</p>";
+                    respond(request, 500, PAGE.replace("<!--error-->", message));
+                    return None;
+                }
                 respond(
                     request,
                     200,
-                    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Session submitted</title><p>Session submitted. Return to tweetctl to see your timeline.</p></html>".into(),
+                    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Session saved</title><p>Session saved. Return to tweetctl to see your timeline.</p></html>".into(),
                 );
                 return Some(credentials);
             }
-            let page = PAGE.replace(
-                "<!--error-->",
-                "<p role=\"alert\">Check the cookie and bearer token, then submit again.</p>",
-            );
-            respond(request, 400, page);
+            respond(request, 400, PAGE.replace("<!--error-->", invalid));
         }
         _ => respond(request, 403, "Open the sign-in link from tweetctl.".into()),
     }
@@ -156,7 +168,9 @@ mod tests {
 
     #[test]
     fn accepts_one_session_from_its_own_form() {
-        let session = Session::start().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let session_file = home.path().join(".twitter-cli/web-session.json");
+        let session = Session::start(session_file.clone()).unwrap();
         let url = Url::parse(&session.url).unwrap();
         let origin = url.origin().ascii_serialization();
         let client = Client::builder()
@@ -170,7 +184,10 @@ mod tests {
         assert!(page.text().unwrap().contains("Connect to tweetctl"));
 
         let form = [
-            ("cookie", "auth_token=fixture-auth; ct0=fixture-csrf"),
+            (
+                "cookie",
+                "auth_token=fixture-auth; ct0=fixture-csrf; other=discard",
+            ),
             ("bearer", "Bearer fixture-bearer"),
         ];
         for (host, source, status) in [
@@ -201,6 +218,27 @@ mod tests {
             .unwrap();
         assert_eq!(invalid.status(), 400);
         assert!(!invalid.text().unwrap().contains("fixture-auth"));
+        assert!(!session_file.exists());
+
+        std::fs::create_dir_all(&session_file).unwrap();
+        let blocked = client
+            .post(url.clone())
+            .header("Origin", &origin)
+            .form(&form)
+            .send()
+            .unwrap();
+        assert_eq!(blocked.status(), 500);
+        assert!(
+            blocked
+                .text()
+                .unwrap()
+                .contains("Could not save the X session")
+        );
+        assert!(matches!(
+            session.result.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        std::fs::remove_dir(&session_file).unwrap();
 
         let accepted = client
             .post(url)
@@ -210,6 +248,23 @@ mod tests {
             .unwrap();
         assert_eq!(accepted.status(), 200);
         assert!(!accepted.text().unwrap().contains("fixture-"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&session_file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "cookie": "auth_token=fixture-auth; ct0=fixture-csrf",
+                "bearer": "fixture-bearer"
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                session_file.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         assert!(
             session
                 .result
