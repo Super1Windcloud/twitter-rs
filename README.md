@@ -11,7 +11,7 @@ cargo install --locked --path .
 tweetctl --version
 ```
 
-Release binaries are built by the GitHub Actions release workflow. For local development, run `cargo run -- --help` from the repository root.
+For local development, run `cargo run -- --help` from the repository root.
 
 ## Authentication
 

@@ -17,7 +17,7 @@ The shipped interface is the standalone `tweetctl` process. Its compatibility co
 - With OAuth, thread replies come from recent search, with direct replies targeted for non-root posts. The web detail route retains the Python focal-post and cursor behavior. Resume with a cursor from the same provider. [Recent search](https://docs.x.com/x-api/posts/search-recent-posts)
 - Article drafts use the public Draft.js payload, which supports two heading levels. Publishing returns a post URL. Media is uploaded through the public initialize, append and finalize flow. [Draft creation](https://docs.x.com/x-api/articles/create-draft-article) · [Article publishing](https://docs.x.com/x-api/articles/publish-article) · [Media upload](https://docs.x.com/x-api/media/quickstart/media-upload-chunked)
 - Web query IDs resolve from explicit overrides, the existing disk cache, bundled defaults and the public metadata source. The Rust doctor reports native dependencies and credential presence. Requests forward credentials only to the intended origin and use a redirect policy of none.
-- The Rust project exposes its CLI as its integration surface. The legacy importable API is available in the historical Python package. Rust release binaries are distributed through GitHub Releases.
+- The Rust project exposes its CLI as its integration surface. The legacy importable API is available in the historical Python package.
 - Configuration preserves common legacy YAML boolean forms such as plain `off` and quoted strings. Some uncommon scalar spellings still follow the Rust YAML parser's broader YAML 1.1 interpretation. Malformed data can produce a structured Rust error where Python emitted a traceback.
 
 ## Reproduce the local checks
@@ -33,4 +33,4 @@ At `24bf967`, the offline corpus passed 40/40 against the release executable on 
 
 On the same machine, 12 paired launches filtering 250 offline tweets measured median wall time of 110.56 ms with the Python CLI and 5.27 ms with the release binary, after two warmups. Both produced equivalent compact JSON.
 
-The rust-anything analyzer supplied the source inventory. The standalone binary was verified with the fixtures, loopback and differential checks above. Authenticated live X requests and the GitHub release workflow remain unverified.
+The rust-anything analyzer supplied the source inventory. The standalone binary was verified with the fixtures, loopback and differential checks above. Authenticated live X requests remain unverified.
