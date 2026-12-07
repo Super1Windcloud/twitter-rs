@@ -58,6 +58,17 @@ tweetctl doctor
 
 `--json` and `--yaml` take precedence over `OUTPUT=json|yaml|rich|auto`. Terminal output is human-readable by default and piped output defaults to YAML. Put `--compact` before a timeline command to emit its reduced JSON array. `--time relative|absolute|iso` controls human-readable timestamps. `--output` writes full tweet data independently of the stdout format. `--input` works offline and reads JSON exported by the Python or Rust CLI.
 
+### Interactive timeline
+
+```sh
+tweetctl feed --type following --interactive
+tweetctl feed --interactive --input exported.json
+```
+
+Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
+
+The interactive view requires a terminal. `--max` controls the requested batch size for online loading, and `--filter` applies to each loaded batch. With `--input`, browsing stays within the exported file.
+
 The CLI reads `./config.yaml`, then `~/.twitter-cli/config.yaml`, then embedded defaults. The configuration includes fetch counts, display time, ranking weights and retry delays. Last-list indices used by `show` are stored in `~/.twitter-cli/last_results.json` with a one-hour TTL. See [config.yaml](config.yaml).
 
 ## Development

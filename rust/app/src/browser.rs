@@ -1,0 +1,162 @@
+mod state;
+mod view;
+
+use std::{
+    io::{self, IsTerminal as _},
+    sync::mpsc::TryRecvError,
+    time::Duration,
+};
+
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseEventKind,
+    },
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use serde_json::Value;
+
+use crate::{
+    error::{Error, Result},
+    feed::{Loader, Options},
+    local::{FilterConfig, RateLimit, TimeStyle},
+};
+
+use self::state::{Action, Load, State};
+
+pub(crate) fn require_terminal() -> Result<()> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err(Error::usage(
+            "--interactive requires a terminal on stdin and stdout.",
+        ))
+    }
+}
+
+pub(crate) fn offline(posts: Vec<Value>, time: TimeStyle) -> Result<()> {
+    let mut state = State::new(time);
+    state.complete(Load::Initial(None), Ok((posts, None)));
+    run("Offline timeline", state, None, None)
+}
+
+pub(crate) fn online(
+    title: &str,
+    time: TimeStyle,
+    options: Options,
+    rate: RateLimit,
+    filter: Option<FilterConfig>,
+    cursor: Option<String>,
+) -> Result<()> {
+    let loader = Loader::start(options, rate, filter)?;
+    run(
+        title,
+        State::new(time),
+        Some(loader),
+        Some(Load::Initial(cursor)),
+    )
+}
+
+fn run(title: &str, mut state: State, loader: Option<Loader>, first: Option<Load>) -> Result<()> {
+    terminal::enable_raw_mode().map_err(terminal_error)?;
+    let _restore = RestoreTerminal;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide).map_err(terminal_error)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
+
+    if let (Some(loader), Some(load)) = (&loader, first) {
+        state.start(loader, load);
+    }
+    let mut viewport = view::Viewport::default();
+    let mut dirty = true;
+    loop {
+        if let Some(loader) = &loader
+            && let Some(load) = state.pending.take()
+        {
+            match loader.results.try_recv() {
+                Ok(result) => {
+                    state.complete(load, result);
+                    dirty = true;
+                }
+                Err(TryRecvError::Empty) => state.pending = Some(load),
+                Err(TryRecvError::Disconnected) => {
+                    state.complete(load, Err(Error::api("The timeline loader stopped.")));
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            terminal
+                .draw(|frame| viewport = view::render(frame, title, &mut state, loader.is_some()))
+                .map_err(terminal_error)?;
+            dirty = false;
+        }
+
+        if !event::poll(Duration::from_millis(80)).map_err(terminal_error)? {
+            continue;
+        }
+        let input = event::read().map_err(terminal_error)?;
+        if matches!(input, Event::Resize(..)) {
+            dirty = true;
+        } else if let Some(action) = action(input, viewport.height) {
+            if action == Action::Quit {
+                return Ok(());
+            }
+            let next = state.act(action, viewport, loader.is_some());
+            if let (Some(loader), Some(load)) = (&loader, next) {
+                state.start(loader, load);
+            }
+            dirty = true;
+        }
+    }
+}
+
+fn action(event: Event, height: usize) -> Option<Action> {
+    match event {
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => Some(Action::Quit),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(Action::Quit)
+                }
+                KeyCode::Up | KeyCode::Char('k') => Some(Action::Up(1)),
+                KeyCode::Down | KeyCode::Char('j') => Some(Action::Down(1)),
+                KeyCode::PageUp => Some(Action::Up(height.saturating_sub(1).max(1))),
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    Some(Action::Down(height.saturating_sub(1).max(1)))
+                }
+                KeyCode::Home => Some(Action::Top),
+                KeyCode::End => Some(Action::Bottom),
+                KeyCode::Char('r') if key.kind == KeyEventKind::Press => Some(Action::Refresh),
+                _ => None,
+            }
+        }
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => Some(Action::Up(3)),
+            MouseEventKind::ScrollDown => Some(Action::Down(3)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn terminal_error(error: io::Error) -> Error {
+    Error::api(format!("Timeline terminal error: {error}"))
+}
+
+struct RestoreTerminal;
+
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Show
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}

@@ -248,3 +248,27 @@ fn doctor_recognizes_explicit_web_credentials_without_printing_them() {
     );
     assert!(!raw.contains("fixture-private"));
 }
+
+#[test]
+fn interactive_feed_requires_a_terminal_and_accepts_no_structured_output_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    for (args, message) in [
+        (vec!["feed", "--interactive"], "requires a terminal"),
+        (
+            vec!["feed", "--interactive", "--json"],
+            "cannot be used with",
+        ),
+        (
+            vec!["-c", "feed", "--interactive"],
+            "cannot be combined with --compact",
+        ),
+    ] {
+        let result = tweetctl(dir.path()).args(&args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(message),
+            "{args:?}"
+        );
+    }
+}

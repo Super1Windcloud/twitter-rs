@@ -30,7 +30,9 @@ path = "rust/app/tests/cli.rs"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
+crossterm = "0.29"
 fancy-regex = "0.16"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "socks"] }
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +41,7 @@ serde-saphyr = { version = "3", default-features = false, features = ["deseriali
 serde_yaml_ng = "0.10"
 sha1 = "0.10"
 tempfile = "3"
+textwrap = { version = "0.16", default-features = false, features = ["unicode-linebreak", "unicode-width"] }
 unicode-normalization = "0.1"
 
 [lints.rust]

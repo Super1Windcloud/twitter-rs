@@ -251,11 +251,7 @@ impl<'a> Web<'a> {
         include_promoted: bool,
         cursor: Option<&str>,
     ) -> Result<(Vec<Value>, Option<String>)> {
-        let operation = if following {
-            Operation::Following
-        } else {
-            Operation::Home
-        };
+        let operation = feed_operation(following);
         timeline_pages(
             self.rate,
             count,
@@ -263,6 +259,23 @@ impl<'a> Web<'a> {
             Timeline::Feed { include_promoted },
             |variables| self.graphql(operation, variables),
         )
+    }
+
+    pub(crate) fn browse_feed_page(
+        &self,
+        following: bool,
+        count: usize,
+        include_promoted: bool,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Value>, Option<String>)> {
+        let timeline = Timeline::Feed { include_promoted };
+        let mut variables = timeline.variables(count.min(self.rate.max_count).clamp(1, 40));
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            variables["cursor"] = json!(cursor);
+        }
+        let response = self.graphql(feed_operation(following), &variables)?;
+        // Keep every returned post so the next server cursor cannot skip a truncated tail.
+        Ok(timeline.parse(&response))
     }
 
     pub(crate) fn thread(
@@ -465,6 +478,14 @@ impl<'a> Web<'a> {
 
 pub(crate) fn has_credentials() -> Result<bool> {
     Ok(Credentials::from_env()?.is_some())
+}
+
+fn feed_operation(following: bool) -> Operation {
+    if following {
+        Operation::Following
+    } else {
+        Operation::Home
+    }
 }
 
 #[derive(Clone, Copy)]

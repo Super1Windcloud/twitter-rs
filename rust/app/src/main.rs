@@ -1,7 +1,9 @@
 mod args;
 mod article;
+mod browser;
 mod client;
 mod error;
+mod feed;
 mod local;
 mod output;
 mod parser;
@@ -86,7 +88,7 @@ fn main() -> ExitCode {
                 Mode::Human.error(&Error::usage("Use only one of --json or --yaml."));
                 return ExitCode::from(2);
             }
-            app.mode.error(&error);
+            mode.error(&error);
             ExitCode::from(if error.usage { 2 } else { 1 })
         }
     }
@@ -166,10 +168,13 @@ impl App {
         self.config.fetch_count(value).map_err(Error::api)
     }
 
-    fn run(&self, command: Command) -> Result<()> {
+    fn run(self, command: Command) -> Result<()> {
         match command {
             Command::Feed(args) => {
                 let following = args.feed_type == "following";
+                if args.interactive {
+                    return self.browse_feed(args, following);
+                }
                 let title = if following {
                     "👥 Following"
                 } else {
@@ -181,30 +186,13 @@ impl App {
                         None,
                     )
                 } else {
-                    let count = self.count(args.timeline.max_count)?;
-                    if let Some(web) = self.web()? {
-                        web.feed(
-                            following,
-                            count,
-                            args.include_promoted,
-                            args.cursor.as_deref(),
-                        )?
-                    } else {
-                        let client = self.client()?;
-                        if args.include_promoted {
-                            return Err(Error::input(
-                                "--include-promoted requires the X web feed.",
-                            ));
-                        }
-                        let me = client.me()?;
-                        let path =
-                            format!("users/{}/timelines/reverse_chronological", item_id(&me)?);
-                        let page = PageRequest {
-                            cursor: args.cursor.as_deref(),
-                            ..PageRequest::new(&path, count)
-                        };
-                        client.posts(page, &[])?
-                    }
+                    let options = feed::Options {
+                        following,
+                        count: self.count(args.timeline.max_count)?,
+                        include_promoted: args.include_promoted,
+                    };
+                    feed::Reader::connect(&self.config.rate_limit, options)?
+                        .batch(args.cursor.as_deref())?
                 };
                 self.timeline(posts, next, &args.timeline, title)
             }
@@ -392,6 +380,43 @@ impl App {
                     .map_err(|err| Error::api(err.to_string()))
             }
         }
+    }
+
+    fn browse_feed(self, args: args::FeedArgs, following: bool) -> Result<()> {
+        if self.compact {
+            return Err(Error::usage(
+                "--interactive cannot be combined with --compact.",
+            ));
+        }
+        browser::require_terminal()?;
+        if let Some(path) = &args.input_file {
+            let mut posts = local::load_tweets_from_json(path).map_err(Error::api)?;
+            if args.timeline.do_filter {
+                posts = local::filter_tweets(posts, &self.config.filter);
+            }
+            return browser::offline(posts, self.time);
+        }
+
+        let options = feed::Options {
+            following,
+            count: self.count(args.timeline.max_count)?,
+            include_promoted: args.include_promoted,
+        };
+        let title = if following {
+            "Following"
+        } else if client::token().is_some() {
+            "Home"
+        } else {
+            "For You"
+        };
+        browser::online(
+            title,
+            self.time,
+            options,
+            self.config.rate_limit,
+            args.timeline.do_filter.then_some(self.config.filter),
+            args.cursor,
+        )
     }
 
     fn timeline(

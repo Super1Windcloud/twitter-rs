@@ -147,6 +147,10 @@ pub(crate) struct FeedArgs {
     #[arg(short = 't', long = "type", default_value = "for-you", value_parser = ["for-you", "following"])]
     pub feed_type: String,
 
+    /// Browse the timeline interactively and load older posts as you scroll.
+    #[arg(long, conflicts_with_all = ["as_json", "as_yaml", "output_file"])]
+    pub interactive: bool,
+
     /// Pagination cursor for continuing a previous feed request.
     #[arg(long)]
     pub cursor: Option<String>,

@@ -120,7 +120,7 @@ fn write_line(mut stream: impl Write, value: &str) -> Result<()> {
     }
 }
 
-fn terminal(value: &str) -> String {
+pub(crate) fn terminal(value: &str) -> String {
     value
         .chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
