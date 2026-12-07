@@ -12,7 +12,7 @@ The shipped interface is the standalone `tweetctl` process. Its compatibility co
 
 ## Observable differences
 
-- The online timeline's web sign-in saves the session to `~/.twitter-cli/web-session.json`. The legacy web credential environment variables take precedence over this file.
+- The online timeline opens web sign-in automatically when no credentials are configured. Web sign-in saves the session to `~/.twitter-cli/web-session.json`. The legacy web credential environment variables take precedence over this file.
 - Running `tweetctl` without a subcommand opens the interactive home timeline. Use `tweetctl feed` for one-shot or scripted output.
 - The native client uses OAuth 2.0 via `TWITTER_API_TOKEN` for the documented X API routes. Explicit web credentials support the personalized feed, Explore News, bookmarks and folders, list timelines, tweet details, and articles when the OAuth token is unset. [X authentication](https://docs.x.com/fundamentals/authentication/overview)
 - OAuth feeds use reverse chronology. OAuth news uses News Search. Post search uses the recent window by default and full-archive search when dates are supplied. Engagement thresholds use the API's `min_likes:` and `min_reposts:` operators. Search relies on the API's supported query operators and access tier. [Timelines](https://docs.x.com/x-api/posts/timelines/introduction) · [News Search](https://docs.x.com/x-api/news/search-news) · [Post search operators](https://docs.x.com/x-api/posts/search/integrate/operators)

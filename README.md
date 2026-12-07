@@ -70,7 +70,7 @@ tweetctl feed --interactive --input exported.json
 
 Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
 
-Press `l` in an online timeline to open a local X web session setup page. Paste your session cookie containing `auth_token` and `ct0` and your X web bearer token. Submitting saves the session to `~/.twitter-cli/web-session.json`, switches to the web timeline, and loads the first page. The file contains plaintext credentials with `0600` permissions on Unix. Press `l` again to replace an expired session.
+An online timeline automatically opens the local X web session setup page if no credentials are configured. Paste your session cookie containing `auth_token` and `ct0` and your X web bearer token. Submitting saves the session to `~/.twitter-cli/web-session.json`, switches to the web timeline, and loads the first page. The file contains plaintext credentials with `0600` permissions on Unix. Press `l` to open the page again or replace an expired session.
 
 The interactive view requires a terminal. `--max` controls the requested batch size for online loading, and `--filter` applies to each loaded batch. With `--input`, browsing stays within the exported file.
 

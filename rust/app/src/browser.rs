@@ -21,6 +21,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::Value;
 
 use crate::{
+    client,
     error::{Error, Result},
     feed::{Loader, Options, Settings},
     local::{FilterConfig, RateLimit, TimeStyle},
@@ -82,7 +83,12 @@ fn run(
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide).map_err(terminal_error)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
 
-    if let (Some(loader), Some(load)) = (&loader, first) {
+    if online.is_some() && client::token().is_none() && matches!(web::credential_source(), Ok(None))
+    {
+        if let Err(error) = open_login(&mut login) {
+            state.message = Some(error.message);
+        }
+    } else if let (Some(loader), Some(load)) = (&loader, first) {
         state.start(loader, load);
     }
     let mut viewport = view::Viewport::default();
