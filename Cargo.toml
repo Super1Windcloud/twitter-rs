@@ -13,6 +13,7 @@ include = [
     "/README.md",
     "/SCHEMA.md",
     "/config.yaml",
+    "/browser-extension",
     "/rust/app/src",
     "/rust/app/tests",
     "/tests/fixtures",

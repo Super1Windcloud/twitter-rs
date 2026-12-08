@@ -46,6 +46,8 @@ pub(crate) enum Command {
     Bookmark(ActionArgs),
     /// Fetch bookmarked tweets, or manage bookmark folders.
     Bookmarks(BookmarksArgs),
+    /// Prepare the Chrome and Firefox extension and register its local bridge.
+    BrowserSetup,
     /// Print a shell completion script for SHELL.
     Completion(CompletionArgs),
     /// Delete a tweet.
@@ -154,6 +156,14 @@ pub(crate) struct FeedArgs {
     #[arg(long, conflicts_with_all = ["as_json", "as_yaml", "output_file"])]
     pub interactive: bool,
 
+    /// Show posts already loaded in the X tab you share from Chrome or Firefox.
+    #[arg(
+        long,
+        requires = "interactive",
+        conflicts_with_all = ["input_file", "cursor", "feed_type", "include_promoted", "no_include_promoted", "do_filter"]
+    )]
+    pub from_browser: bool,
+
     /// Pagination cursor for continuing a previous feed request.
     #[arg(long)]
     pub cursor: Option<String>,
@@ -183,6 +193,7 @@ impl FeedArgs {
         Self {
             feed_type: DEFAULT_FEED_TYPE.into(),
             interactive: true,
+            from_browser: false,
             cursor: None,
             input_file: None,
             include_promoted: false,

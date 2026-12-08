@@ -289,6 +289,21 @@ fn interactive_feed_requires_a_terminal_and_accepts_no_structured_output_flag() 
         (vec![], "requires a terminal"),
         (vec!["feed", "--interactive"], "requires a terminal"),
         (
+            vec!["feed", "--from-browser", "--interactive"],
+            "requires a terminal",
+        ),
+        (vec!["feed", "--from-browser"], "--interactive"),
+        (
+            vec![
+                "feed",
+                "--from-browser",
+                "--interactive",
+                "--input",
+                "export.json",
+            ],
+            "cannot be used with",
+        ),
+        (
             vec!["feed", "--interactive", "--json"],
             "cannot be used with",
         ),

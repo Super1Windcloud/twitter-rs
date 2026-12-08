@@ -80,6 +80,18 @@ An online timeline automatically opens the local X web session setup page if no 
 
 The interactive view requires a terminal. `--max` controls the requested batch size for online loading, and `--filter` applies to each loaded batch. With `--input`, browsing stays within the exported file.
 
+### Read from a signed-in browser tab
+
+On macOS or Linux, run `tweetctl browser-setup` to prepare the extension and register the local bridge. The command prints the extension paths for Chrome and Firefox. In Chrome, open `chrome://extensions`, enable Developer mode, and choose **Load unpacked**. In Firefox, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the printed `manifest.json`. Firefox removes temporary add-ons when it restarts. If you move the `tweetctl` executable, run `tweetctl browser-setup` again.
+
+```sh
+tweetctl feed --from-browser --interactive
+```
+
+Open your signed-in X timeline and click the **Tweetctl** extension in that tab. The terminal shows up to 50 posts already present on the page. Use `--max` to show fewer. The toolbar badge shows `OK` when the transfer succeeds. Hover over a `!` badge to see the error. To import a fresh snapshot, rerun the command and click the extension again.
+
+The extension reads post IDs, handles, timestamps and text from the tab you share. The snapshot stays local and uses the existing read-only terminal view.
+
 The CLI reads `./config.yaml`, then `~/.twitter-cli/config.yaml`, then embedded defaults. The configuration includes fetch counts, display time, ranking weights and retry delays. Last-list indices used by `show` are stored in `~/.twitter-cli/last_results.json` with a one-hour TTL. See [config.yaml](config.yaml).
 
 ## Development

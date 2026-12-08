@@ -1,6 +1,7 @@
 mod args;
 mod article;
 mod browser;
+mod browser_import;
 mod client;
 mod error;
 mod feed;
@@ -29,6 +30,9 @@ use crate::{
 };
 
 fn main() -> ExitCode {
+    if let Some(status) = browser_import::native_host() {
+        return status;
+    }
     let cli = Cli::parse();
     let command = cli
         .command
@@ -138,7 +142,7 @@ fn output_args(command: &Command) -> OutputArgs {
         Command::News(args) => args.output,
         Command::Status(args) | Command::Whoami(args) => *args,
         Command::Doctor(args) => args.output,
-        Command::Completion(_) => OutputArgs::default(),
+        Command::BrowserSetup | Command::Completion(_) => OutputArgs::default(),
     }
 }
 
@@ -173,6 +177,7 @@ impl App {
 
     fn run(self, command: Command) -> Result<()> {
         match command {
+            Command::BrowserSetup => browser_import::setup(),
             Command::Feed(args) => {
                 let following = args.feed_type == "following";
                 if args.interactive {
@@ -392,6 +397,14 @@ impl App {
             ));
         }
         browser::require_terminal()?;
+        if args.from_browser {
+            let limit = args
+                .timeline
+                .max_count
+                .map(|count| self.count(Some(count)))
+                .transpose()?;
+            return browser::from_browser(self.time, limit);
+        }
         if let Some(path) = &args.input_file {
             let mut posts = local::load_tweets_from_json(path).map_err(Error::api)?;
             if args.timeline.do_filter {

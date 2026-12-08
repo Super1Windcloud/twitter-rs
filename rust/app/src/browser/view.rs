@@ -396,6 +396,9 @@ pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<PostRow> 
 
 fn metrics(post: &Value) -> Span<'static> {
     let metrics = &post["metrics"];
+    if metrics.is_null() {
+        return Span::raw("");
+    }
     let summary = format!(
         "♥ {}   ↻ {}   ↩ {}",
         metrics["likes"].as_i64().unwrap_or_default(),

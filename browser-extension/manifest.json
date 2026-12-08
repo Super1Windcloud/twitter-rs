@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Tweetctl",
+  "version": "1.0.0",
+  "description": "Send loaded X posts from the current tab to your tweetctl terminal.",
+  "minimum_chrome_version": "121",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": { "default_title": "Send loaded X posts to Tweetctl" },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-import@tweetctl.local",
+      "strict_min_version": "121.0"
+    }
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtaEdID4ul9m8PHZnPdpiFnCns9wn9lS6pA+tEtm7/vfWOFa0NWPGUs63qpBP/9GgOlkaE3xUbPp8FbCCIR/Hl4mvmAzEL7bQn4Svx4woS2MYE5TBemsgAiElWyeGHYmUWAK2l5PnSgENEp0d0RkNUtDHbJcwQdkYKasyUy7TPrY+3bHkGA9qidDTDgyf1uxC46jzXtp6i4CPEBDO7DKPcDFLtGOeZ6yZCN8t3NbRfWmQPCwUF4IWC5mCtAmGY3/EJauk0MU9rX4iV7tNG9MzbWdvAPe4Qbz9TvBWymrmcCU/IwxCu5Kr0Pag8OjOXj8SNIx4Yi39Lgqsc1c33vti/wIDAQAB"
+}

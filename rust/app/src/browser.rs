@@ -22,6 +22,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::Value;
 
 use crate::{
+    browser_import::Inbox,
     client::{self, Reaction},
     error::{Error, Result},
     feed::{Loader, Options, Response, Settings},
@@ -48,7 +49,14 @@ pub(crate) fn require_terminal() -> Result<()> {
 pub(crate) fn offline(posts: Vec<Value>, time: TimeStyle) -> Result<()> {
     let mut state = State::new(time);
     state.complete(Load::Initial(None), Ok((posts, None)));
-    run("Offline timeline", state, None, None)
+    run("Offline timeline", state, None, None, None)
+}
+
+pub(crate) fn from_browser(time: TimeStyle, limit: Option<usize>) -> Result<()> {
+    let inbox = Inbox::start(limit)?;
+    let mut state = State::new(time);
+    state.message = Some("Click the Tweetctl extension in your X tab to import posts.".into());
+    run("Browser timeline", state, None, None, Some(inbox))
 }
 
 pub(crate) fn online(
@@ -68,6 +76,7 @@ pub(crate) fn online(
             filter,
         })),
         Some(Load::Initial(cursor)),
+        None,
     )
 }
 
@@ -76,6 +85,7 @@ fn run(
     mut state: State,
     online: Option<Arc<Settings>>,
     first: Option<Load>,
+    mut inbox: Option<Inbox>,
 ) -> Result<()> {
     let mut loader = online
         .as_ref()
@@ -110,6 +120,13 @@ fn run(
     let mut dirty = true;
     let mut mouse_dirty = false;
     loop {
+        if let Some(waiting) = &inbox
+            && let Some(result) = waiting.poll()
+        {
+            inbox = None;
+            state.complete(Load::Initial(None), result.map(|posts| (posts, None)));
+            dirty = true;
+        }
         if let (Some(settings), Some(session)) = (&online, &login) {
             let result = match session.result.try_recv() {
                 Ok(result) => Some(result),
