@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Margin, Rect},
+    layout::{Constraint, Layout, Margin, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
@@ -8,17 +8,83 @@ use ratatui::{
 use serde_json::Value;
 
 use crate::{
+    client::Reaction,
     local::{TimeStyle, format_time},
     output::{terminal, text},
     text::tweet_weighted_length,
 };
 
-use super::state::{Draft, REPLY_LIMIT, State};
+use super::state::{Action, Draft, REPLY_LIMIT, State};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Viewport {
     pub width: usize,
     pub height: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Click {
+    Post {
+        index: usize,
+        action: Option<Action>,
+    },
+    SendReply,
+    CancelReply,
+}
+
+#[derive(Default)]
+pub(super) struct Rendered {
+    pub viewport: Viewport,
+    hits: Vec<(Rect, Click)>,
+}
+
+impl Rendered {
+    pub fn target(&self, column: u16, row: u16) -> Option<Click> {
+        let position = Position::new(column, row);
+        self.hits
+            .iter()
+            .find_map(|(area, target)| area.contains(position).then_some(*target))
+    }
+
+    fn buttons(
+        &mut self,
+        area: Rect,
+        buttons: &[(&'static str, Click)],
+        enabled: bool,
+    ) -> Line<'static> {
+        let mut line = Line::default();
+        let style = if enabled {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        for (index, &(label, target)) in buttons.iter().enumerate() {
+            let gap = u16::from(index > 0);
+            let offset = line.width() as u16 + gap;
+            let span = Span::styled(label, style);
+            let width = span.width() as u16;
+            if area.height == 0 || offset + width > area.width {
+                break;
+            }
+            if enabled {
+                self.hits
+                    .push((Rect::new(area.x + offset, area.y, width, 1), target));
+            }
+            if gap > 0 {
+                line.push_span(" ");
+            }
+            line.push_span(span);
+        }
+        line
+    }
+}
+
+pub(super) enum PostRow {
+    Text(Line<'static>),
+    Engagement,
+    Gap,
 }
 
 pub(super) fn render(
@@ -27,7 +93,7 @@ pub(super) fn render(
     state: &mut State,
     online: bool,
     login_url: Option<&str>,
-) -> Viewport {
+) -> Rendered {
     let [header, content, editor, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -44,6 +110,10 @@ pub(super) fn render(
     let viewport = Viewport {
         width: usize::from(area.width).max(1),
         height: usize::from(area.height),
+    };
+    let mut rendered = Rendered {
+        viewport,
+        ..Rendered::default()
     };
     state.clamp_top(viewport);
 
@@ -65,25 +135,49 @@ pub(super) fn render(
     );
 
     let mut visible = Vec::with_capacity(viewport.height);
+    let selecting = online && state.draft.is_none() && login_url.is_none();
+    let actions_enabled = selecting && state.pending.is_none() && state.writing.is_none();
     for (index, post) in state.posts.iter().enumerate().skip(state.top.post) {
         let skip = if index == state.top.post {
             state.top.line
         } else {
             0
         };
-        visible.extend(
-            rows(post, viewport.width, state.time)
-                .into_iter()
-                .skip(skip)
-                .take(viewport.height - visible.len())
-                .map(|line| {
-                    if index == state.selected && online {
-                        line.style(Style::default().bg(Color::DarkGray).fg(Color::White))
-                    } else {
-                        line
-                    }
-                }),
-        );
+        for row in rows(post, viewport.width, state.time)
+            .into_iter()
+            .skip(skip)
+            .take(viewport.height - visible.len())
+        {
+            let area = Rect::new(area.x, area.y + visible.len() as u16, area.width, 1);
+            let mut line = match row {
+                PostRow::Text(line) => line,
+                PostRow::Engagement if online => {
+                    let buttons = post_buttons(post, index, area.width);
+                    let mut line = rendered.buttons(area, &buttons, actions_enabled);
+                    line.push_span("   ");
+                    line.push_span(metrics(post));
+                    line
+                }
+                PostRow::Engagement => Line::from(metrics(post)),
+                PostRow::Gap => {
+                    visible.push(Line::default());
+                    continue;
+                }
+            };
+            if selecting {
+                rendered.hits.push((
+                    area,
+                    Click::Post {
+                        index,
+                        action: None,
+                    },
+                ));
+            }
+            if index == state.selected && online {
+                line = line.style(Style::default().bg(Color::DarkGray).fg(Color::White));
+            }
+            visible.push(line);
+        }
         if visible.len() == viewport.height {
             break;
         }
@@ -92,8 +186,53 @@ pub(super) fn render(
     if let Some(draft) = &state.draft {
         render_reply(frame, editor.inner(margin), draft);
     }
-    render_footer(frame, footer.inner(margin), state, online, login_url);
-    viewport
+    render_footer(
+        frame,
+        footer.inner(margin),
+        state,
+        online,
+        login_url,
+        &mut rendered,
+    );
+    rendered
+}
+
+fn post_buttons(post: &Value, index: usize, width: u16) -> [(&'static str, Click); 3] {
+    let liked = post["liked"] == true;
+    let bookmarked = post["bookmarked"] == true;
+    let labels = [
+        if liked { "[Unlike]" } else { "[Like]" },
+        if bookmarked {
+            "[Unbookmark]"
+        } else {
+            "[Bookmark]"
+        },
+        "[Reply]",
+    ];
+    let labels = if labels.iter().map(|label| label.len()).sum::<usize>() + 2 <= usize::from(width)
+    {
+        labels
+    } else {
+        [
+            if liked { "[♥]" } else { "[♡]" },
+            if bookmarked { "[◆]" } else { "[◇]" },
+            "[↩]",
+        ]
+    };
+    let actions = [
+        Action::React(Reaction::Like),
+        Action::React(Reaction::Bookmark),
+        Action::Reply,
+    ];
+    std::array::from_fn(|position| {
+        (
+            labels[position],
+            Click::Post {
+                index,
+                action: Some(actions[position]),
+            },
+        )
+    })
 }
 
 fn render_footer(
@@ -102,6 +241,7 @@ fn render_footer(
     state: &State,
     online: bool,
     login_url: Option<&str>,
+    rendered: &mut Rendered,
 ) {
     let muted = Style::default().fg(Color::DarkGray);
     let status = if let Some(url) = login_url {
@@ -121,19 +261,34 @@ fn render_footer(
     } else {
         Span::raw("")
     };
+    let mut lines = vec![Line::from(status)];
     let controls: &[&str] = if login_url.is_some() {
         &["Complete web sign-in in your browser   q Quit"]
     } else if state.draft.is_some() {
-        &["Enter Send   Alt+Enter New line   Esc Cancel"]
+        let buttons_area =
+            area.intersection(Rect::new(area.x, area.y.saturating_add(1), area.width, 1));
+        let mut buttons = rendered.buttons(
+            buttons_area,
+            &[
+                ("[Send]", Click::SendReply),
+                ("[Cancel]", Click::CancelReply),
+            ],
+            state.writing.is_none(),
+        );
+        buttons.push_span(Span::styled(
+            "   Enter Send   Esc Cancel   Alt+Enter New line",
+            muted,
+        ));
+        lines.push(buttons);
+        &[]
     } else if online {
         &[
-            "↑↓ Scroll   Tab Select   f Like   b Bookmark   c Reply   q Quit",
+            "↑↓ Scroll   Click/Tab Select   f Like   b Bookmark   c Reply   q Quit",
             "Shift+Tab Previous   F Unlike   B Unbookmark   r Refresh   l Web login",
         ]
     } else {
         &["↑↓ Scroll   PgUp/PgDn Page   q Quit"]
     };
-    let mut lines = vec![Line::from(status)];
     lines.extend(controls.iter().map(|&control| Line::styled(control, muted)));
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -173,7 +328,7 @@ fn render_reply(frame: &mut Frame<'_>, area: Rect, draft: &Draft) {
     );
 }
 
-pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<Line<'static>> {
+pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<PostRow> {
     let author = &post["author"];
     let handle = one_line(text(author, "screenName"));
     let timestamp = one_line(&format_time(text(post, "createdAt"), time));
@@ -182,7 +337,7 @@ pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<Line<'sta
     } else {
         ""
     };
-    let mut lines = vec![Line::from(vec![
+    let mut lines = vec![PostRow::Text(Line::from(vec![
         Span::styled(
             format!("@{handle}{verified}"),
             Style::default()
@@ -193,17 +348,17 @@ pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<Line<'sta
             format!("   {timestamp}"),
             Style::default().fg(Color::DarkGray),
         ),
-    ])];
+    ]))];
 
     let body = terminal(text(post, "text")).replace('\t', "    ");
     for line in body.lines() {
         if line.trim().is_empty() {
-            lines.push(Line::default());
+            lines.push(PostRow::Text(Line::default()));
         } else {
             lines.extend(
                 textwrap::wrap(line, width.max(1))
                     .into_iter()
-                    .map(|row| Line::raw(row.into_owned())),
+                    .map(|row| PostRow::Text(Line::raw(row.into_owned()))),
             );
         }
     }
@@ -219,25 +374,27 @@ pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<Line<'sta
         lines.extend(
             textwrap::wrap(&summary, width.max(1))
                 .into_iter()
-                .map(|line| Line::styled(line.into_owned(), Style::default().fg(Color::Gray))),
+                .map(|line| {
+                    PostRow::Text(Line::styled(
+                        line.into_owned(),
+                        Style::default().fg(Color::Gray),
+                    ))
+                }),
         );
     }
+    lines.extend([PostRow::Engagement, PostRow::Gap]);
+    lines
+}
+
+fn metrics(post: &Value) -> Span<'static> {
     let metrics = &post["metrics"];
-    let metrics_text = format!(
-        "♥ {}{}   ↻ {}   ↩ {}{}",
+    let summary = format!(
+        "♥ {}   ↻ {}   ↩ {}",
         metrics["likes"].as_i64().unwrap_or_default(),
-        if post["liked"] == true { " Liked" } else { "" },
         metrics["retweets"].as_i64().unwrap_or_default(),
         metrics["replies"].as_i64().unwrap_or_default(),
-        if post["bookmarked"] == true {
-            "   ◆ Bookmarked"
-        } else {
-            ""
-        },
     );
-    lines.push(Line::styled(metrics_text, Style::default().fg(Color::Gray)));
-    lines.push(Line::default());
-    lines
+    Span::styled(summary, Style::default().fg(Color::Gray))
 }
 
 fn one_line(value: &str) -> String {
@@ -249,7 +406,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use serde_json::json;
 
-    use super::{State, TimeStyle, render};
+    use super::{Click, Rendered, State, TimeStyle, render};
     use crate::browser::state::{Action, Load};
 
     #[test]
@@ -260,13 +417,13 @@ mod tests {
             json!({"id":"1", "text":"First post", "author":{"screenName":"one"}}),
             json!({"id":"2", "text":"Second post", "author":{"screenName":"two"}, "liked":true, "bookmarked":true}),
         ], None)));
-        let mut viewport = super::Viewport::default();
+        let mut rendered = Rendered::default();
         terminal
             .draw(|frame| {
-                viewport = render(frame, "For You", &mut state, true, None);
+                rendered = render(frame, "For You", &mut state, true, None);
             })
             .unwrap();
-        state.act(Action::NextPost, viewport, true);
+        state.act(Action::NextPost, rendered.viewport, true);
         terminal
             .draw(|frame| {
                 render(frame, "For You", &mut state, true, None);
@@ -276,19 +433,81 @@ mod tests {
         assert_eq!(buffer.cell((2, 2)).unwrap().bg, Color::Reset);
         assert_eq!(buffer.cell((2, 6)).unwrap().bg, Color::DarkGray);
         let content = terminal.backend().to_string();
-        assert!(content.contains("Liked"));
-        assert!(content.contains("Bookmarked"));
+        assert!(content.contains("[Unlike]"));
+        assert!(content.contains("[Unbookmark]"));
 
         state.open_reply();
         state.draft.as_mut().unwrap().text = "你好".into();
         terminal
             .draw(|frame| {
-                render(frame, "For You", &mut state, true, None);
+                rendered = render(frame, "For You", &mut state, true, None);
             })
             .unwrap();
         let content = terminal.backend().to_string();
         assert!(content.contains("Reply to @two"));
         assert!(content.contains("4/280"));
         assert!(content.contains("Enter Send"));
+        assert_eq!(rendered.target(2, 13), Some(Click::SendReply));
+        assert_eq!(rendered.target(9, 13), Some(Click::CancelReply));
+        assert_eq!(rendered.target(2, 2), None);
+    }
+
+    #[test]
+    fn post_buttons_follow_visible_rows_after_scroll_and_resize() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.complete(
+            Load::Initial(None),
+            Ok((
+                vec![
+                    json!({"id":"1", "text":"First post"}),
+                    json!({"id":"2", "text":"Second post"}),
+                ],
+                None,
+            )),
+        );
+        let mut rendered = Rendered::default();
+        terminal
+            .draw(|frame| {
+                rendered = render(frame, "For You", &mut state, true, None);
+            })
+            .unwrap();
+        assert_eq!(
+            rendered.target(2, 4),
+            Some(Click::Post {
+                index: 0,
+                action: Some(Action::React(crate::client::Reaction::Like))
+            })
+        );
+        assert_eq!(
+            rendered.target(8, 4),
+            Some(Click::Post {
+                index: 0,
+                action: None
+            })
+        );
+        state.act(Action::Down(3), rendered.viewport, true);
+        terminal.backend_mut().resize(24, 10);
+        terminal
+            .draw(|frame| {
+                rendered = render(frame, "For You", &mut state, true, None);
+            })
+            .unwrap();
+        assert_eq!(
+            rendered.target(10, 5),
+            Some(Click::Post {
+                index: 1,
+                action: Some(Action::Reply)
+            })
+        );
+        assert_eq!(
+            rendered.target(10, 4),
+            Some(Click::Post {
+                index: 1,
+                action: None
+            })
+        );
+        assert_eq!(rendered.target(10, 6), None);
+        assert!(terminal.backend().to_string().contains("[↩]"));
     }
 }

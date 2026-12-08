@@ -12,7 +12,7 @@ use crossterm::{
     cursor::{Hide, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -28,7 +28,10 @@ use crate::{
     output, web,
 };
 
-use self::state::{Action, Load, State};
+use self::{
+    state::{Action, Load, State},
+    view::{Click, Rendered},
+};
 
 pub(crate) fn require_terminal() -> Result<()> {
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -98,7 +101,8 @@ fn run(
     } else if let (Some(loader), Some(load)) = (&loader, first) {
         state.start(loader, load);
     }
-    let mut viewport = view::Viewport::default();
+    let mut rendered = Rendered::default();
+    let mut pressed = None;
     let mut dirty = true;
     loop {
         if let (Some(settings), Some(session)) = (&online, &login) {
@@ -164,9 +168,11 @@ fn run(
             terminal
                 .draw(|frame| {
                     let login_url = login.as_ref().map(|session| session.url.as_str());
-                    viewport = view::render(frame, title, &mut state, loader.is_some(), login_url);
+                    rendered = view::render(frame, title, &mut state, loader.is_some(), login_url);
                 })
                 .map_err(terminal_error)?;
+            // A new frame can move posts or change which actions a row offers.
+            pressed = None;
             dirty = false;
         }
 
@@ -174,13 +180,25 @@ fn run(
             continue;
         }
         let input = event::read().map_err(terminal_error)?;
+        let clicked = mouse_click(&input, &rendered, &mut pressed);
         if matches!(input, Event::Resize(..)) {
             dirty = true;
+            continue;
         } else if let Some(loader) = &loader
             && state.draft.is_some()
         {
-            dirty = edit_reply(&mut state, loader, input);
-        } else if let Some(action) = action(input, viewport.height) {
+            dirty = edit_reply(&mut state, loader, input, clicked);
+            continue;
+        }
+        let viewport = rendered.viewport;
+        let action = if let Some(Click::Post { index, action }) = clicked {
+            state.selected = index;
+            dirty = true;
+            action
+        } else {
+            action(input, viewport.height)
+        };
+        if let Some(action) = action {
             match action {
                 Action::Quit if state.writing.is_none() => return Ok(()),
                 Action::WebLogin if online.is_some() && state.writing.is_none() => {
@@ -214,19 +232,38 @@ fn run(
     }
 }
 
-fn edit_reply(state: &mut State, loader: &Loader, input: Event) -> bool {
+fn mouse_click(input: &Event, rendered: &Rendered, pressed: &mut Option<Click>) -> Option<Click> {
+    let Event::Mouse(mouse) = input else {
+        return None;
+    };
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            *pressed = rendered.target(mouse.column, mouse.row);
+            None
+        }
+        MouseEventKind::Up(MouseButton::Left) => pressed
+            .take()
+            .filter(|target| rendered.target(mouse.column, mouse.row) == Some(*target)),
+        MouseEventKind::Drag(MouseButton::Left) => {
+            *pressed = None;
+            None
+        }
+        _ => None,
+    }
+}
+
+fn edit_reply(state: &mut State, loader: &Loader, input: Event, clicked: Option<Click>) -> bool {
     let Some(draft) = &mut state.draft else {
         return false;
     };
     if state.writing.is_some() {
         return false;
     }
-    match input {
-        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-            KeyCode::Esc => {
-                state.draft = None;
-                state.message = None;
-            }
+    match (clicked, input) {
+        (Some(Click::SendReply), _) => state.submit_reply(loader),
+        (Some(Click::CancelReply), _) => state.cancel_reply(),
+        (_, Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Esc => state.cancel_reply(),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => draft.text.push('\n'),
             KeyCode::Enter if key.kind == KeyEventKind::Press => state.submit_reply(loader),
             KeyCode::Backspace => {
@@ -242,7 +279,7 @@ fn edit_reply(state: &mut State, loader: &Loader, input: Event) -> bool {
             }
             _ => return false,
         },
-        Event::Paste(text) => {
+        (_, Event::Paste(text)) => {
             let text = text
                 .replace("\r\n", "\n")
                 .replace('\r', "\n")
@@ -350,11 +387,13 @@ impl Drop for RestoreTerminal {
 mod tests {
     use std::sync::mpsc;
 
-    use crossterm::event::KeyEvent;
+    use crossterm::event::{KeyEvent, MouseEvent};
+    use ratatui::{Terminal, backend::TestBackend};
     use serde_json::json;
 
     use super::{
-        Action, Event, KeyCode, KeyModifiers, Load, Loader, State, TimeStyle, action, edit_reply,
+        Action, Click, Event, KeyCode, KeyModifiers, Load, Loader, MouseButton, MouseEventKind,
+        Rendered, State, TimeStyle, action, edit_reply, mouse_click, view,
     };
     use crate::feed::{Interaction, Request};
 
@@ -366,17 +405,18 @@ mod tests {
         let mut state = State::new(TimeStyle::Relative);
         state.complete(Load::Initial(None), Ok((vec![json!({"id":"42"})], None)));
         let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let edit = |state: &mut State, input| edit_reply(state, &loader, input, None);
         assert_eq!(action(key(KeyCode::Char('c')), 10), Some(Action::Reply));
         state.open_reply();
 
-        edit_reply(&mut state, &loader, key(KeyCode::Enter));
+        edit(&mut state, key(KeyCode::Enter));
         assert!(incoming.try_recv().is_err());
-        edit_reply(&mut state, &loader, key(KeyCode::Char('q')));
-        edit_reply(&mut state, &loader, Event::Paste("你好\r\nX".into()));
-        edit_reply(&mut state, &loader, key(KeyCode::Backspace));
-        edit_reply(&mut state, &loader, key(KeyCode::Char('!')));
+        edit(&mut state, key(KeyCode::Char('q')));
+        edit(&mut state, Event::Paste("你好\r\nX".into()));
+        edit(&mut state, key(KeyCode::Backspace));
+        edit(&mut state, key(KeyCode::Char('!')));
         assert!(incoming.try_recv().is_err());
-        edit_reply(&mut state, &loader, key(KeyCode::Enter));
+        edit(&mut state, key(KeyCode::Enter));
         let Request::Interact {
             id,
             interaction: Interaction::Reply(text),
@@ -386,7 +426,7 @@ mod tests {
         };
         assert_eq!(id, "42");
         assert_eq!(text, "q你好\n!");
-        assert!(!edit_reply(&mut state, &loader, key(KeyCode::Enter)));
+        assert!(!edit(&mut state, key(KeyCode::Enter)));
         assert!(incoming.try_recv().is_err());
         state.complete_interaction(
             &id,
@@ -394,7 +434,66 @@ mod tests {
             Err(crate::error::Error::http(403)),
         );
         assert_eq!(state.draft.as_ref().unwrap().text, "q你好\n!");
-        edit_reply(&mut state, &loader, key(KeyCode::Esc));
+        edit(&mut state, key(KeyCode::Esc));
         assert!(state.draft.is_none());
+    }
+
+    #[test]
+    fn reply_editor_accepts_complete_mouse_clicks_for_send_and_cancel() {
+        let (requests, incoming) = mpsc::sync_channel(1);
+        let (_, results) = mpsc::sync_channel(1);
+        let loader = Loader { requests, results };
+        let mut state = State::new(TimeStyle::Relative);
+        state.complete(Load::Initial(None), Ok((vec![json!({"id":"42"})], None)));
+        state.open_reply();
+        state.draft.as_mut().unwrap().text = "reply".into();
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut rendered = Rendered::default();
+        terminal
+            .draw(|frame| {
+                rendered = view::render(frame, "Home", &mut state, true, None);
+            })
+            .unwrap();
+        let mouse = |kind, column| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 11,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let down = |column| mouse(MouseEventKind::Down(MouseButton::Left), column);
+        let up = |column| mouse(MouseEventKind::Up(MouseButton::Left), column);
+        let mut pressed = None;
+
+        assert_eq!(mouse_click(&up(2), &rendered, &mut pressed), None);
+        assert_eq!(mouse_click(&down(2), &rendered, &mut pressed), None);
+        assert_eq!(mouse_click(&up(9), &rendered, &mut pressed), None);
+        assert_eq!(mouse_click(&down(2), &rendered, &mut pressed), None);
+        let clicked = mouse_click(&up(2), &rendered, &mut pressed);
+        assert_eq!(clicked, Some(Click::SendReply));
+        assert!(edit_reply(&mut state, &loader, up(2), clicked));
+        assert!(
+            matches!(incoming.try_recv(), Ok(Request::Interact { id, interaction: Interaction::Reply(text) }) if id == "42" && text == "reply")
+        );
+        assert!(!edit_reply(
+            &mut state,
+            &loader,
+            up(9),
+            Some(Click::CancelReply)
+        ));
+
+        state.complete_interaction(
+            "42",
+            Interaction::Reply("reply".into()),
+            Err(crate::error::Error::http(403)),
+        );
+        assert_eq!(mouse_click(&down(9), &rendered, &mut pressed), None);
+        let clicked = mouse_click(&up(9), &rendered, &mut pressed);
+        assert_eq!(clicked, Some(Click::CancelReply));
+        assert!(edit_reply(&mut state, &loader, up(9), clicked));
+        assert!(state.draft.is_none());
+        assert!(incoming.try_recv().is_err());
     }
 }

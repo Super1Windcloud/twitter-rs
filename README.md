@@ -70,7 +70,7 @@ tweetctl feed --interactive --input exported.json
 
 Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
 
-In an online timeline, use `Tab` / `Shift+Tab` to select a post. Press `f` to like it or `b` to bookmark it. Press the same key again to undo a known active state, or use `F` / `B` to explicitly remove a like or bookmark. OAuth timeline responses may omit your previous like and bookmark state. Press `c` to write a plain-text reply, `Enter` to send, `Alt+Enter` for a new line, or `Esc` to discard the draft. A failed reply keeps the draft open.
+In an online timeline, click a post or use `Tab` / `Shift+Tab` to select it. Click the `[Like]`, `[Bookmark]`, and `[Reply]` buttons under each post, or use `f`, `b`, and `c`. When the current state is known, clicking `[Unlike]` or `[Unbookmark]` reverses it. Use `F` / `B` to remove a like or bookmark explicitly when the state is unknown. OAuth timeline responses may omit your previous like and bookmark state. In the reply editor, click `[Send]` or `[Cancel]`, or press `Enter` or `Esc`. Use `Alt+Enter` for a new line. A failed reply keeps the draft open.
 
 Interactive actions use the same account as the timeline. Web sessions use X web requests. OAuth sessions need `like.write`, `bookmark.write`, and `tweet.write` for the respective actions. [X OAuth scope reference](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping)
 

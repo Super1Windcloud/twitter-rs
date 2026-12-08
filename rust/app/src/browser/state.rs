@@ -228,6 +228,11 @@ impl State {
         }
     }
 
+    pub(super) fn cancel_reply(&mut self) {
+        self.draft = None;
+        self.message = None;
+    }
+
     pub(super) fn react(&mut self, loader: &Loader, reaction: Reaction) {
         let (id, reaction) = match self.target() {
             Ok((post, id)) => {
