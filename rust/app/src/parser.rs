@@ -228,10 +228,16 @@ fn tweet_author(tweet: &Value) -> &Value {
 
 /// Parse a GraphQL tweet, including retweet, quote and visibility wrappers.
 pub(crate) fn parse_tweet(result: &Value) -> Option<Value> {
-    parse_tweet_at_depth(result, 0)
+    parse_tweet_at_depth(result, 0, TweetView::Export)
 }
 
-fn parse_tweet_at_depth(result: &Value, depth: usize) -> Option<Value> {
+#[derive(Clone, Copy)]
+enum TweetView {
+    Export,
+    Browser,
+}
+
+fn parse_tweet_at_depth(result: &Value, depth: usize, view: TweetView) -> Option<Value> {
     let (tweet, subscriber_only) = visibility(result);
     if depth > 2
         || tweet["__typename"] == "TweetTombstone"
@@ -292,6 +298,13 @@ fn parse_tweet_at_depth(result: &Value, depth: usize) -> Option<Value> {
         "isPromoted": false,
         "possiblySensitive": truthy(&legacy["possibly_sensitive"]) || truthy(&legacy["possiblySensitive"]),
     });
+    if matches!(view, TweetView::Browser) {
+        for (wire, field) in [("favorited", "liked"), ("bookmarked", "bookmarked")] {
+            if let Some(active) = legacy[wire].as_bool() {
+                result[field] = json!(active);
+            }
+        }
+    }
     for (wire, field) in [
         ("conversation_id_str", "conversationId"),
         ("in_reply_to_status_id_str", "inReplyToStatusId"),
@@ -312,8 +325,11 @@ fn parse_tweet_at_depth(result: &Value, depth: usize) -> Option<Value> {
     if let Some(markdown) = markdown {
         result["articleText"] = json!(markdown);
     }
-    if let Some(quoted) = parse_tweet_at_depth(&actual["quoted_status_result"]["result"], depth + 1)
-    {
+    if let Some(quoted) = parse_tweet_at_depth(
+        &actual["quoted_status_result"]["result"],
+        depth + 1,
+        TweetView::Export,
+    ) {
         result["quotedTweet"] = json!({
             "id": quoted["id"],
             "text": quoted["text"],
@@ -385,6 +401,22 @@ pub(crate) fn parse_timeline(
     response: &Value,
     include_promoted: bool,
 ) -> (Vec<Value>, Option<String>) {
+    parse_timeline_for(response, include_promoted, TweetView::Export)
+}
+
+/// Parse a browser page, including the signed-in user's engagement state.
+pub(crate) fn parse_browser_timeline(
+    response: &Value,
+    include_promoted: bool,
+) -> (Vec<Value>, Option<String>) {
+    parse_timeline_for(response, include_promoted, TweetView::Browser)
+}
+
+fn parse_timeline_for(
+    response: &Value,
+    include_promoted: bool,
+    view: TweetView,
+) -> (Vec<Value>, Option<String>) {
     collect_timeline(response, |entry, item| {
         let promoted = entry["entryId"]
             .as_str()
@@ -393,7 +425,7 @@ pub(crate) fn parse_timeline(
         if promoted && !include_promoted {
             return None;
         }
-        let mut tweet = parse_tweet(&item["tweet_results"]["result"])?;
+        let mut tweet = parse_tweet_at_depth(&item["tweet_results"]["result"], 0, view)?;
         tweet["isPromoted"] = json!(promoted);
         Some(tweet)
     })
@@ -426,7 +458,29 @@ pub(crate) fn parse_bookmark_folders(response: &Value) -> (Vec<Value>, Option<St
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{parse_bookmark_folders, parse_timeline, parse_user, parse_users};
+    use super::{
+        parse_bookmark_folders, parse_browser_timeline, parse_timeline, parse_user, parse_users,
+    };
+
+    #[test]
+    fn browser_viewer_flags_belong_to_the_original_post_and_stay_out_of_exports() {
+        let mut payload: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/home_timeline.json"))
+                .unwrap();
+        let repost = payload.pointer_mut("/data/home/home_timeline_urt/instructions/0/entries/1/content/itemContent/tweet_results/result/legacy").unwrap();
+        repost["favorited"] = json!(false);
+        let original = &mut repost["retweeted_status_result"]["result"]["legacy"];
+        original["favorited"] = json!(true);
+        original["bookmarked"] = json!(false);
+        let (browser, _) = parse_browser_timeline(&payload, false);
+        assert!(browser[0].get("liked").is_none());
+        assert_eq!(browser[1]["id"], "20");
+        assert_eq!(browser[1]["liked"], true);
+        assert_eq!(browser[1]["bookmarked"], false);
+        let (export, _) = parse_timeline(&payload, false);
+        assert!(export[1].get("liked").is_none());
+        assert!(export[1].get("bookmarked").is_none());
+    }
 
     #[test]
     fn parses_a_legacy_bookmark_collection_page() {

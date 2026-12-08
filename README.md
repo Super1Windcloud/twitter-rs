@@ -70,6 +70,10 @@ tweetctl feed --interactive --input exported.json
 
 Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
 
+In an online timeline, use `Tab` / `Shift+Tab` to select a post. Press `f` to like it or `b` to bookmark it. Press the same key again to undo a known active state, or use `F` / `B` to explicitly remove a like or bookmark. OAuth timeline responses may omit your previous like and bookmark state. Press `c` to write a plain-text reply, `Enter` to send, `Alt+Enter` for a new line, or `Esc` to discard the draft. A failed reply keeps the draft open.
+
+Interactive actions use the same account as the timeline. Web sessions use X web requests. OAuth sessions need `like.write`, `bookmark.write`, and `tweet.write` for the respective actions. [X OAuth scope reference](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping)
+
 An online timeline automatically opens the local X web session setup page if no credentials are configured. Paste the `auth_token` and `ct0` cookie values into their respective fields, then paste the token after `Bearer` from the `authorization` request header. Submitting saves the session to `~/.twitter-cli/web-session.json`, switches to the web timeline, and loads the first page. The file contains plaintext credentials with `0600` permissions on Unix. Press `l` to open the page again or replace an expired session.
 
 The interactive view requires a terminal. `--max` controls the requested batch size for online loading, and `--filter` applies to each loaded batch. With `--input`, browsing stays within the exported file.

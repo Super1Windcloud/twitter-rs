@@ -158,6 +158,25 @@ pub(crate) enum Action {
     Delete,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reaction {
+    Like,
+    Unlike,
+    Bookmark,
+    Unbookmark,
+}
+
+impl From<Reaction> for Action {
+    fn from(reaction: Reaction) -> Self {
+        match reaction {
+            Reaction::Like => Self::Like,
+            Reaction::Unlike => Self::Unlike,
+            Reaction::Bookmark => Self::Bookmark,
+            Reaction::Unbookmark => Self::Unbookmark,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FollowOutcome {
     Complete,

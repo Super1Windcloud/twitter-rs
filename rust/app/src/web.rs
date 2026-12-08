@@ -1,4 +1,4 @@
-//! Read-only compatibility for X web timelines, post detail, and Explore News.
+//! X web timelines, post detail, Explore News, and interactive timeline actions.
 
 mod session;
 
@@ -14,17 +14,17 @@ use std::{
 use regex::Regex;
 use reqwest::{
     Url,
-    blocking::Client,
+    blocking::{Client, RequestBuilder},
     header::{AUTHORIZATION, COOKIE, HeaderValue, RETRY_AFTER},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    client::http_client,
+    client::{Reaction, http_client, numeric_id},
     error::{Error, Result},
     local::{RateLimit, cache_directory, write_owner_only},
-    parser::{array, parse_bookmark_folders, parse_timeline, parse_tweet},
+    parser::{array, parse_bookmark_folders, parse_browser_timeline, parse_timeline, parse_tweet},
 };
 
 pub(crate) use session::{credential_source, session_path};
@@ -34,7 +34,7 @@ const PUBLIC_METADATA_URL: &str = "https://raw.githubusercontent.com/fa0311/twit
 const CACHE_FILE: &str = "query_ids_cache.json";
 const CACHE_TTL: f64 = 86_400.0;
 const MAX_COUNT: usize = 10_000;
-const FALLBACK_COUNT: usize = 10;
+const FALLBACK_COUNT: usize = 15;
 const FEATURES: &[&str] = &[
     "responsive_web_graphql_exclude_directive_enabled",
     "creator_subscriptions_tweet_preview_api_enabled",
@@ -66,6 +66,8 @@ enum Operation {
     BookmarkFolders,
     BookmarkFolder,
     List,
+    React(Reaction),
+    Reply,
 }
 
 impl Operation {
@@ -81,7 +83,16 @@ impl Operation {
             Self::BookmarkFolders => ("BookmarkFoldersSlice", "i78YDd0Tza-dV4SYs58kRg"),
             Self::BookmarkFolder => ("BookmarkFolderTimeline", "hNY7X2xE2N7HVF6Qb_mu6w"),
             Self::List => ("ListLatestTweetsTimeline", "UMc_lPEeKz_WiKSY8ZT7yw"),
+            Self::React(Reaction::Like) => ("FavoriteTweet", "lI07N6Otwv1PhnEgXILM7A"),
+            Self::React(Reaction::Unlike) => ("UnfavoriteTweet", "ZYKSe-w7KEslx3JhSIk5LA"),
+            Self::React(Reaction::Bookmark) => ("CreateBookmark", "aoDbu3RHznuiSkQ9aNM67Q"),
+            Self::React(Reaction::Unbookmark) => ("DeleteBookmark", "Wlmlj2-xzyS1GN3a6cj-mQ"),
+            Self::Reply => ("CreateTweet", "wR5Z_lEibLvkew3tF9w-Sg"),
         }
+    }
+
+    fn is_write(self) -> bool {
+        matches!(self, Self::React(_) | Self::Reply)
     }
 
     fn query(self, variables: &Value) -> Vec<(&'static str, String)> {
@@ -248,6 +259,7 @@ fn sensitive_header(value: &str) -> Result<HeaderValue> {
 
 pub(crate) struct Web<'a> {
     http: Client,
+    graphql_url: &'a str,
     credentials: Credentials,
     rate: &'a RateLimit,
 }
@@ -262,6 +274,7 @@ impl<'a> Web<'a> {
     pub(crate) fn with_credentials(rate: &'a RateLimit, credentials: Credentials) -> Result<Self> {
         Ok(Self {
             http: http_client()?,
+            graphql_url: GRAPHQL_URL,
             credentials,
             rate,
         })
@@ -298,7 +311,52 @@ impl<'a> Web<'a> {
         }
         let response = self.graphql(feed_operation(following), &variables)?;
         // Keep every returned post so the next server cursor cannot skip a truncated tail.
-        Ok(timeline.parse(&response))
+        Ok(parse_browser_timeline(&response, include_promoted))
+    }
+
+    pub(crate) fn react(&self, reaction: Reaction, id: &str) -> Result<()> {
+        numeric_id(id, "tweet ID")?;
+        let mut variables = json!({"tweet_id": id});
+        if reaction == Reaction::Unlike {
+            variables["dark_request"] = json!(false);
+        }
+        let field = match reaction {
+            Reaction::Like => "favorite_tweet",
+            Reaction::Unlike => "unfavorite_tweet",
+            Reaction::Bookmark => "tweet_bookmark_put",
+            Reaction::Unbookmark => "tweet_bookmark_delete",
+        };
+        let response = self.graphql(Operation::React(reaction), &variables)?;
+        if response["data"][field] == "Done" {
+            Ok(())
+        } else {
+            Err(Error::api("X did not confirm the requested change."))
+        }
+    }
+
+    pub(crate) fn reply(&self, id: &str, text: &str) -> Result<()> {
+        numeric_id(id, "tweet ID")?;
+        let response = self.graphql(
+            Operation::Reply,
+            &json!({
+                "tweet_text": text,
+                "media": {"media_entities": [], "possibly_sensitive": false},
+                "semantic_annotation_ids": [],
+                "dark_request": false,
+                "disallowed_reply_options": null,
+                "reply": {"in_reply_to_tweet_id": id, "exclude_reply_user_ids": []},
+            }),
+        )?;
+        let result = &response["data"]["create_tweet"]["tweet_results"]["result"];
+        let created = result["rest_id"]
+            .as_str()
+            .or_else(|| result["tweet"]["rest_id"].as_str());
+        if created.is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            Ok(())
+        } else {
+            Err(Error::api("X did not confirm that the reply was posted."))
+        }
     }
 
     pub(crate) fn thread(
@@ -404,7 +462,7 @@ impl<'a> Web<'a> {
                 if !valid_query_id(query_id) {
                     return Err(Error::input(format!("Invalid TWITTER_QID_{name}")));
                 }
-                return self.get(operation, query_id, variables);
+                return self.send(operation, query_id, variables);
             }
         }
 
@@ -417,19 +475,22 @@ impl<'a> Web<'a> {
             .map(String::as_str)
             .filter(|value| valid_query_id(value))
             .unwrap_or(fallback);
-        match self.get(operation, query_id, variables) {
-            Err(error) if is_stale_query(&error) => {
+        match self.send(operation, query_id, variables) {
+            Err(error)
+                if is_stale_query(&error)
+                    && (!operation.is_write() || error.status != Some(422)) =>
+            {
                 if let Ok(ids) = fetch_query_ids(&self.http)
                     && let Some(next) = ids.get(name).filter(|next| *next != query_id)
                 {
-                    let result = self.get(operation, next, variables);
+                    let result = self.send(operation, next, variables);
                     if result.is_ok() {
                         let _ = save_cache(ids);
                     }
                     return result;
                 }
                 if query_id != fallback {
-                    return self.get(operation, fallback, variables);
+                    return self.send(operation, fallback, variables);
                 }
                 Err(error)
             }
@@ -437,21 +498,36 @@ impl<'a> Web<'a> {
         }
     }
 
-    fn get(&self, operation: Operation, query_id: &str, variables: &Value) -> Result<Value> {
+    fn request(&self, operation: Operation, query_id: &str, variables: &Value) -> RequestBuilder {
         let (name, _) = operation.route();
-        let query = operation.query(variables);
-        let url = format!("{GRAPHQL_URL}{query_id}/{name}");
+        let url = format!("{}{query_id}/{name}", self.graphql_url);
+        let request = if operation.is_write() {
+            let mut body = json!({"queryId": query_id, "variables": variables});
+            if matches!(operation, Operation::Reply) {
+                body["features"] = reply_features();
+            }
+            self.http
+                .post(url)
+                .json(&body)
+                .header("origin", "https://x.com")
+                .header("referer", "https://x.com/")
+                .header("x-twitter-active-user", "yes")
+        } else {
+            self.http.get(url).query(&operation.query(variables))
+        };
+        // Attach credentials only to the fixed X origin. The shared client disables redirects.
+        request
+            .header(AUTHORIZATION, self.credentials.authorization.clone())
+            .header(COOKIE, self.credentials.cookie.clone())
+            .header("x-csrf-token", self.credentials.csrf.clone())
+            .header("x-twitter-auth-type", "OAuth2Session")
+    }
+
+    fn send(&self, operation: Operation, query_id: &str, variables: &Value) -> Result<Value> {
         let mut attempts = 0;
         loop {
-            // Attach credentials only to this fixed X origin. The shared client disables redirects.
             let response = self
-                .http
-                .get(&url)
-                .query(&query)
-                .header(AUTHORIZATION, self.credentials.authorization.clone())
-                .header(COOKIE, self.credentials.cookie.clone())
-                .header("x-csrf-token", self.credentials.csrf.clone())
-                .header("x-twitter-auth-type", "OAuth2Session")
+                .request(operation, query_id, variables)
                 .send()
                 .map_err(|_| Error::new("network_error", "X web API request failed"))?;
             let status = response.status();
@@ -471,6 +547,9 @@ impl<'a> Web<'a> {
             };
             let graphql_error = &value["errors"][0];
             if status.as_u16() == 429 || graphql_error["code"].as_u64() == Some(88) {
+                if operation.is_write() {
+                    return Err(Error::http(429));
+                }
                 let delay = retry_after.map_or_else(
                     || self.rate.retry_base_delay * 2_f64.powi(attempts),
                     |seconds| seconds as f64,
@@ -494,9 +573,57 @@ impl<'a> Web<'a> {
             if !graphql_error.is_null() || !value.is_object() {
                 return Err(Error::api("X web API returned a GraphQL error"));
             }
+            if operation.is_write()
+                && !(value["errors"].is_null()
+                    || value["errors"].as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(Error::api("X web API returned an invalid write response"));
+            }
             return Ok(value);
         }
     }
+}
+
+fn reply_features() -> Value {
+    json!({
+        "premium_content_api_read_enabled": false,
+        "communities_web_enable_tweet_community_results_fetch": true,
+        "c9s_tweet_anatomy_moderator_badge_enabled": true,
+        "responsive_web_grok_analyze_button_fetch_trends_enabled": false,
+        "responsive_web_grok_analyze_post_followups_enabled": true,
+        "rweb_cashtags_composer_attachment_enabled": true,
+        "responsive_web_jetfuel_frame": true,
+        "rweb_sports_post_context_enabled": true,
+        "responsive_web_grok_share_attachment_enabled": true,
+        "responsive_web_grok_annotations_enabled": true,
+        "responsive_web_edit_tweet_api_enabled": true,
+        "rweb_conversational_replies_downvote_enabled": false,
+        "graphql_is_translatable_rweb_tweet_is_translatable_enabled": true,
+        "view_counts_everywhere_api_enabled": true,
+        "longform_notetweets_consumption_enabled": true,
+        "responsive_web_twitter_article_tweet_consumption_enabled": true,
+        "content_disclosure_indicator_enabled": true,
+        "content_disclosure_ai_generated_indicator_enabled": true,
+        "responsive_web_grok_show_grok_translated_post": true,
+        "responsive_web_grok_analysis_button_from_backend": true,
+        "post_ctas_fetch_enabled": false,
+        "longform_notetweets_rich_text_read_enabled": true,
+        "longform_notetweets_inline_media_enabled": false,
+        "profile_label_improvements_pcf_label_in_post_enabled": true,
+        "responsive_web_profile_redirect_enabled": true,
+        "rweb_tipjar_consumption_enabled": false,
+        "verified_phone_label_enabled": false,
+        "responsive_web_nested_quote_preview_enabled": true,
+        "articles_preview_enabled": true,
+        "rweb_cashtags_enabled": true,
+        "responsive_web_grok_community_note_auto_translation_is_enabled": true,
+        "freedom_of_speech_not_reach_fetch_enabled": true,
+        "standardized_nudges_misinfo": true,
+        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": true,
+        "responsive_web_grok_image_annotation_enabled": true,
+        "responsive_web_grok_imagine_annotation_enabled": true,
+        "responsive_web_graphql_timeline_navigation_enabled": true,
+    })
 }
 
 fn feed_operation(following: bool) -> Operation {
@@ -989,13 +1116,117 @@ fn news_stories(instructions: &Value, count: usize) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::{thread, time::Duration};
+
+    use reqwest::blocking::Client;
     use serde_json::{Value, json};
+    use tiny_http::{Method, Response, Server};
 
     use super::{
-        Credentials, Operation, Timeline, article_result, folder_pages, news_stories,
+        Credentials, Operation, Timeline, Web, article_result, folder_pages, news_stories,
         stale_payload, timeline_pages, valid_query_id,
     };
-    use crate::local::RateLimit;
+    use crate::{client::Reaction, local::RateLimit};
+
+    #[test]
+    fn web_interactions_send_post_variables_and_require_confirmation() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/i/api/graphql/", server.server_addr());
+        let rate = RateLimit::default();
+        let web = Web {
+            http: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            graphql_url: &base,
+            credentials: Credentials::from_browser("test-session", "test-csrf", "test-bearer")
+                .unwrap(),
+            rate: &rate,
+        };
+        let serve = thread::spawn(move || {
+            let responses = [
+                (
+                    "FavoriteTweet",
+                    json!({"data":{"favorite_tweet":"Done"}}),
+                    200,
+                ),
+                (
+                    "UnfavoriteTweet",
+                    json!({"data":{"unfavorite_tweet":"Done"}}),
+                    200,
+                ),
+                (
+                    "CreateBookmark",
+                    json!({"data":{"tweet_bookmark_put":"Done"}}),
+                    200,
+                ),
+                (
+                    "DeleteBookmark",
+                    json!({"data":{"tweet_bookmark_delete":"Done"}}),
+                    200,
+                ),
+                (
+                    "CreateTweet",
+                    json!({"data":{"create_tweet":{"tweet_results":{"result":{"rest_id":"100"}}}}}),
+                    200,
+                ),
+                ("CreateTweet", json!({"data":{}}), 200),
+                ("CreateTweet", json!({"errors":[{"code":88}]}), 429),
+            ];
+            for (operation, reply, status) in responses {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(request.method(), &Method::Post);
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                let (prefix, name) = request.url().rsplit_once('/').unwrap();
+                assert_eq!(name, operation);
+                let (base, query_id) = prefix.rsplit_once('/').unwrap();
+                assert_eq!(base, "/i/api/graphql");
+                assert!(
+                    request
+                        .headers()
+                        .iter()
+                        .any(|header| header.field.equiv("X-Csrf-Token")
+                            && header.value.as_str() == "test-csrf")
+                );
+                assert_eq!(body["queryId"], query_id);
+                if operation == "CreateTweet" {
+                    assert_eq!(body["variables"]["reply"]["in_reply_to_tweet_id"], "42");
+                    assert_eq!(body["variables"]["tweet_text"], "你好\nX");
+                    assert!(body["features"].is_object());
+                } else {
+                    assert_eq!(body["variables"]["tweet_id"], "42");
+                    if operation == "UnfavoriteTweet" {
+                        assert_eq!(body["variables"]["dark_request"], false);
+                    }
+                }
+                request
+                    .respond(Response::from_string(reply.to_string()).with_status_code(status))
+                    .unwrap();
+            }
+            assert!(
+                server
+                    .recv_timeout(Duration::from_millis(150))
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        for reaction in [
+            Reaction::Like,
+            Reaction::Unlike,
+            Reaction::Bookmark,
+            Reaction::Unbookmark,
+        ] {
+            web.react(reaction, "42").unwrap();
+        }
+        web.reply("42", "你好\nX").unwrap();
+        assert!(web.reply("42", "你好\nX").is_err());
+        assert_eq!(web.reply("42", "你好\nX").unwrap_err().status, Some(429));
+        serve.join().unwrap();
+    }
 
     #[test]
     fn credentials_forward_only_required_cookies_and_mark_secrets_sensitive() {

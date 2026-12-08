@@ -11,8 +11,8 @@ use std::{
 use crossterm::{
     cursor::{Hide, Show},
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -21,11 +21,11 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::Value;
 
 use crate::{
-    client,
+    client::{self, Reaction},
     error::{Error, Result},
-    feed::{Loader, Options, Settings},
+    feed::{Loader, Options, Response, Settings},
     local::{FilterConfig, RateLimit, TimeStyle},
-    web,
+    output, web,
 };
 
 use self::state::{Action, Load, State};
@@ -80,7 +80,14 @@ fn run(
     terminal::enable_raw_mode().map_err(terminal_error)?;
     let _restore = RestoreTerminal;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture, Hide).map_err(terminal_error)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        Hide
+    )
+    .map_err(terminal_error)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
 
     if online.is_some() && client::token().is_none() && matches!(web::credential_source(), Ok(None))
@@ -123,16 +130,32 @@ fn run(
             }
         }
         if let Some(loader) = &loader
-            && let Some(load) = state.pending.take()
+            && (state.pending.is_some() || state.writing.is_some())
         {
             match loader.results.try_recv() {
-                Ok(result) => {
-                    state.complete(load, result.map_err(timeline_error));
+                Ok(Response::Page(result)) => {
+                    if let Some(load) = state.pending.take() {
+                        state.complete(load, result.map_err(timeline_error));
+                    }
                     dirty = true;
                 }
-                Err(TryRecvError::Empty) => state.pending = Some(load),
+                Ok(Response::Interaction {
+                    id,
+                    interaction,
+                    result,
+                }) => {
+                    state.complete_interaction(&id, interaction, result);
+                    dirty = true;
+                }
+                Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
-                    state.complete(load, Err(Error::api("The timeline loader stopped.")));
+                    let error = Error::api("The timeline loader stopped.");
+                    if let Some(load) = state.pending.take() {
+                        state.complete(load, Err(error));
+                    } else {
+                        state.writing = None;
+                        state.message = Some(error.message);
+                    }
                     dirty = true;
                 }
             }
@@ -153,24 +176,82 @@ fn run(
         let input = event::read().map_err(terminal_error)?;
         if matches!(input, Event::Resize(..)) {
             dirty = true;
+        } else if let Some(loader) = &loader
+            && state.draft.is_some()
+        {
+            dirty = edit_reply(&mut state, loader, input);
         } else if let Some(action) = action(input, viewport.height) {
-            if action == Action::Quit {
-                return Ok(());
-            }
-            if action == Action::WebLogin && online.is_some() {
-                if let Err(error) = open_login(&mut login) {
-                    state.message = Some(error.message);
+            match action {
+                Action::Quit if state.writing.is_none() => return Ok(()),
+                Action::WebLogin if online.is_some() && state.writing.is_none() => {
+                    if let Err(error) = open_login(&mut login) {
+                        state.message = Some(error.message);
+                    }
                 }
-                dirty = true;
-                continue;
-            }
-            let next = state.act(action, viewport, loader.is_some());
-            if let (Some(loader), Some(load)) = (&loader, next) {
-                state.start(loader, load);
+                Action::React(reaction) if login.is_none() && viewport.height > 0 => {
+                    if let Some(loader) = &loader {
+                        state.react(loader, reaction);
+                    }
+                }
+                Action::Reply
+                    if loader.is_some()
+                        && login.is_none()
+                        && viewport.height > 0
+                        && state.pending.is_none()
+                        && state.writing.is_none() =>
+                {
+                    state.open_reply()
+                }
+                _ => {
+                    let next = state.act(action, viewport, loader.is_some());
+                    if let (Some(loader), Some(load)) = (&loader, next) {
+                        state.start(loader, load);
+                    }
+                }
             }
             dirty = true;
         }
     }
+}
+
+fn edit_reply(state: &mut State, loader: &Loader, input: Event) -> bool {
+    let Some(draft) = &mut state.draft else {
+        return false;
+    };
+    if state.writing.is_some() {
+        return false;
+    }
+    match input {
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Esc => {
+                state.draft = None;
+                state.message = None;
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => draft.text.push('\n'),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => state.submit_reply(loader),
+            KeyCode::Backspace => {
+                draft.text.pop();
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+            {
+                draft.text.push(ch)
+            }
+            _ => return false,
+        },
+        Event::Paste(text) => {
+            let text = text
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\t', "    ");
+            draft.text.push_str(&output::terminal(&text));
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn action(event: Event, height: usize) -> Option<Action> {
@@ -189,8 +270,28 @@ fn action(event: Event, height: usize) -> Option<Action> {
                 }
                 KeyCode::Home => Some(Action::Top),
                 KeyCode::End => Some(Action::Bottom),
+                KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    Some(Action::PreviousPost)
+                }
+                KeyCode::Tab => Some(Action::NextPost),
+                KeyCode::BackTab => Some(Action::PreviousPost),
                 KeyCode::Char('r') if key.kind == KeyEventKind::Press => Some(Action::Refresh),
                 KeyCode::Char('l') if key.kind == KeyEventKind::Press => Some(Action::WebLogin),
+                KeyCode::Char(ch)
+                    if key.kind == KeyEventKind::Press
+                        && !key.modifiers.intersects(
+                            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                        ) =>
+                {
+                    match ch {
+                        'f' => Some(Action::React(Reaction::Like)),
+                        'F' => Some(Action::React(Reaction::Unlike)),
+                        'b' => Some(Action::React(Reaction::Bookmark)),
+                        'B' => Some(Action::React(Reaction::Unbookmark)),
+                        'c' => Some(Action::Reply),
+                        _ => None,
+                    }
+                }
                 _ => None,
             }
         }
@@ -236,10 +337,64 @@ impl Drop for RestoreTerminal {
     fn drop(&mut self) {
         let _ = execute!(
             io::stdout(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen,
             Show
         );
         let _ = terminal::disable_raw_mode();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use crossterm::event::KeyEvent;
+    use serde_json::json;
+
+    use super::{
+        Action, Event, KeyCode, KeyModifiers, Load, Loader, State, TimeStyle, action, edit_reply,
+    };
+    use crate::feed::{Interaction, Request};
+
+    #[test]
+    fn reply_input_is_modal_and_sends_only_on_enter() {
+        let (requests, incoming) = mpsc::sync_channel(1);
+        let (_, results) = mpsc::sync_channel(1);
+        let loader = Loader { requests, results };
+        let mut state = State::new(TimeStyle::Relative);
+        state.complete(Load::Initial(None), Ok((vec![json!({"id":"42"})], None)));
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert_eq!(action(key(KeyCode::Char('c')), 10), Some(Action::Reply));
+        state.open_reply();
+
+        edit_reply(&mut state, &loader, key(KeyCode::Enter));
+        assert!(incoming.try_recv().is_err());
+        edit_reply(&mut state, &loader, key(KeyCode::Char('q')));
+        edit_reply(&mut state, &loader, Event::Paste("你好\r\nX".into()));
+        edit_reply(&mut state, &loader, key(KeyCode::Backspace));
+        edit_reply(&mut state, &loader, key(KeyCode::Char('!')));
+        assert!(incoming.try_recv().is_err());
+        edit_reply(&mut state, &loader, key(KeyCode::Enter));
+        let Request::Interact {
+            id,
+            interaction: Interaction::Reply(text),
+        } = incoming.try_recv().unwrap()
+        else {
+            panic!("Enter should send a reply request");
+        };
+        assert_eq!(id, "42");
+        assert_eq!(text, "q你好\n!");
+        assert!(!edit_reply(&mut state, &loader, key(KeyCode::Enter)));
+        assert!(incoming.try_recv().is_err());
+        state.complete_interaction(
+            &id,
+            Interaction::Reply(text),
+            Err(crate::error::Error::http(403)),
+        );
+        assert_eq!(state.draft.as_ref().unwrap().text, "q你好\n!");
+        edit_reply(&mut state, &loader, key(KeyCode::Esc));
+        assert!(state.draft.is_none());
     }
 }
