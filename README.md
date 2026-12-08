@@ -93,7 +93,9 @@ Cargo tests cover the executable, exported JSON compatibility, response fixtures
 
 ### Release
 
-Set an unpublished version in `Cargo.toml`, update `Cargo.lock` with `cargo update -p tweetctl`, and commit the release changes. Sign in to crates.io with `cargo login` if needed, then run `just publish` from the repository root. The recipe runs formatting checks, Clippy, and tests before Cargo builds and uploads the package.
+Sign in to crates.io with `cargo login` if needed, then run `just publish` from the repository root. Cargo checks that the package files are clean before the recipe increments the patch version in `Cargo.toml`, updates `Cargo.lock`, and runs `just check`. After a successful upload, commit the two version files.
+
+Use `just publish dry-run` to validate and package the next version without uploading. A dry run or failed release restores the original version files.
 
 ## 中文
 
