@@ -1,5 +1,3 @@
-use std::time::{Duration, Instant};
-
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     buffer::{Buffer, CellWidth},
@@ -9,28 +7,14 @@ use ratatui::{
 
 use super::view::{Click, Rendered};
 
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    Drag(Position, Position),
-    Word(Position),
-}
-
 #[derive(Default)]
 pub(super) struct TextSelection {
     anchor: Option<Position>,
-    last_click: Option<(Position, Instant)>,
-    selection: Option<Selection>,
+    selection: Option<(Position, Position)>,
 }
 
 impl TextSelection {
-    pub(super) fn handle_mouse(
-        &mut self,
-        mouse: MouseEvent,
-        frame: &Rendered,
-        now: Instant,
-    ) -> bool {
+    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, frame: &Rendered) -> bool {
         let position = Position::new(mouse.column, mouse.row);
         let previous = self.selection;
         match mouse.kind {
@@ -42,34 +26,19 @@ impl TextSelection {
                         None | Some(Click::Post { action: None, .. })
                     );
                 self.anchor = on_text.then_some(position);
-                if !on_text {
-                    self.last_click = None;
-                }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(anchor) = self.anchor {
-                    self.last_click = None;
-                    self.selection =
-                        Some(Selection::Drag(anchor, clamp(position, frame.text_area)));
+                    let end = clamp(position, frame.text_area);
+                    self.selection = (end != anchor).then_some((anchor, end));
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(anchor) = self.anchor.take() {
-                    if matches!(self.selection, Some(Selection::Drag(..))) {
-                        self.selection =
-                            Some(Selection::Drag(anchor, clamp(position, frame.text_area)));
-                    } else if anchor == position {
-                        if self.last_click.is_some_and(|(last, time)| {
-                            last == position && now.duration_since(time) <= DOUBLE_CLICK
-                        }) {
-                            self.selection = Some(Selection::Word(position));
-                            self.last_click = None;
-                        } else {
-                            self.last_click = Some((position, now));
-                        }
-                    } else {
-                        self.last_click = None;
-                    }
+                if let Some(anchor) = self.anchor.take()
+                    && self.selection.is_some()
+                {
+                    let end = clamp(position, frame.text_area);
+                    self.selection = (end != anchor).then_some((anchor, end));
                 }
             }
             _ => {}
@@ -78,11 +47,10 @@ impl TextSelection {
     }
 
     pub(super) fn paint(&self, buffer: &mut Buffer, area: Rect) -> Option<String> {
-        let (start, end) = match self.selection? {
-            Selection::Drag(anchor, end) if (anchor.y, anchor.x) <= (end.y, end.x) => (anchor, end),
-            Selection::Drag(anchor, end) => (end, anchor),
-            Selection::Word(position) => word_at(buffer, area, position)?,
-        };
+        let (mut start, mut end) = self.selection?;
+        if (start.y, start.x) > (end.y, end.x) {
+            std::mem::swap(&mut start, &mut end);
+        }
         if !area.contains(start) || !area.contains(end) {
             return None;
         }
@@ -139,44 +107,6 @@ fn row_cells(buffer: &Buffer, area: Rect, row: u16) -> impl Iterator<Item = (u16
         next = column.saturating_add(cell.cell_width().max(1));
         Some((column, next.min(area.right()) - 1, cell.symbol()))
     })
-}
-
-fn word_at(buffer: &Buffer, area: Rect, position: Position) -> Option<(Position, Position)> {
-    let is_word = |symbol: &str| {
-        symbol
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-    };
-    let mut cells = row_cells(buffer, area, position.y);
-    let mut word_start = None;
-    while let Some((first, last, symbol)) = cells.next() {
-        if is_word(symbol) {
-            word_start.get_or_insert(first);
-        } else {
-            word_start = None;
-        }
-        if last < position.x {
-            continue;
-        }
-        if symbol.trim().is_empty() {
-            return None;
-        }
-        let (start, end) = if let Some(start) = word_start {
-            let end = cells
-                .take_while(|&(_, _, symbol)| is_word(symbol))
-                .last()
-                .map_or(last, |(_, end, _)| end);
-            (start, end)
-        } else {
-            (first, last)
-        };
-        return Some((
-            Position::new(start, position.y),
-            Position::new(end, position.y),
-        ));
-    }
-    None
 }
 
 #[cfg(target_os = "macos")]

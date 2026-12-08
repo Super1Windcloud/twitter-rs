@@ -6,7 +6,7 @@ mod web_login;
 use std::{
     io::{self, IsTerminal as _},
     sync::{Arc, mpsc::TryRecvError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crossterm::{
@@ -191,7 +191,7 @@ fn run(
         }
         let input = event::read().map_err(terminal_error)?;
         if let Event::Mouse(mouse) = input {
-            mouse_dirty = selection.handle_mouse(mouse, &rendered, Instant::now());
+            mouse_dirty = selection.handle_mouse(mouse, &rendered);
         }
         if let Event::Key(key) = input
             && key.kind == KeyEventKind::Press
@@ -410,10 +410,7 @@ impl Drop for RestoreTerminal {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
+    use std::sync::mpsc;
 
     use crossterm::event::{KeyEvent, MouseEvent};
     use ratatui::{Terminal, backend::TestBackend, style::Color};
@@ -426,7 +423,7 @@ mod tests {
     use crate::feed::{Interaction, Request};
 
     #[test]
-    fn mouse_selects_words_and_wide_text_across_rows() {
+    fn mouse_selects_wide_text_across_rows_only_on_drag() {
         let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
         let mut state = State::new(TimeStyle::Relative);
         state.complete(
@@ -449,7 +446,6 @@ mod tests {
             (rendered, selected)
         };
         let (rendered, _) = paint(&mut terminal, &selection);
-        let now = Instant::now();
         let mouse = |kind, column, row| MouseEvent {
             kind,
             column,
@@ -460,26 +456,28 @@ mod tests {
         let drag = MouseEventKind::Drag(MouseButton::Left);
         let up = MouseEventKind::Up(MouseButton::Left);
 
-        selection.handle_mouse(mouse(down, 7, 4), &rendered, now);
-        selection.handle_mouse(mouse(drag, 9, 3), &rendered, now);
-        selection.handle_mouse(mouse(up, 9, 3), &rendered, now);
+        selection.handle_mouse(mouse(down, 7, 4), &rendered);
+        selection.handle_mouse(mouse(drag, 9, 3), &rendered);
+        selection.handle_mouse(mouse(up, 9, 3), &rendered);
         let (_, selected) = paint(&mut terminal, &selection);
         assert_eq!(selected.as_deref(), Some("你好\nsecond"));
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(8, 3)].bg, Color::LightCyan);
         assert_eq!(buffer[(7, 3)].bg, Color::Reset);
 
-        selection.handle_mouse(mouse(down, 3, 3), &rendered, now);
-        selection.handle_mouse(mouse(up, 3, 3), &rendered, now);
+        for _ in 0..2 {
+            selection.handle_mouse(mouse(down, 3, 3), &rendered);
+            selection.handle_mouse(mouse(up, 3, 3), &rendered);
+            let (_, selected) = paint(&mut terminal, &selection);
+            assert_eq!(selected, None);
+            assert_eq!(terminal.backend().buffer()[(3, 3)].bg, Color::Reset);
+        }
+
+        selection.handle_mouse(mouse(down, 3, 3), &rendered);
+        selection.handle_mouse(mouse(drag, 3, 3), &rendered);
+        selection.handle_mouse(mouse(up, 3, 3), &rendered);
         let (_, selected) = paint(&mut terminal, &selection);
         assert_eq!(selected, None);
-
-        let shortly_after = now + Duration::from_millis(100);
-        selection.handle_mouse(mouse(down, 3, 3), &rendered, shortly_after);
-        selection.handle_mouse(mouse(up, 3, 3), &rendered, shortly_after);
-        let (_, selected) = paint(&mut terminal, &selection);
-        assert_eq!(selected.as_deref(), Some("alpha"));
-        assert_eq!(terminal.backend().buffer()[(2, 3)].bg, Color::LightCyan);
     }
 
     #[test]

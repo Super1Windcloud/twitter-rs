@@ -150,7 +150,7 @@ pub(super) fn render(
             .take(viewport.height - visible.len())
         {
             let area = Rect::new(area.x, area.y + visible.len() as u16, area.width, 1);
-            let mut line = match row {
+            let line = match row {
                 PostRow::Text(line) => line,
                 PostRow::Engagement if online => {
                     let buttons = post_buttons(post, index, area.width);
@@ -174,8 +174,12 @@ pub(super) fn render(
                     },
                 ));
             }
-            if index == state.selected && online {
-                line = line.style(Style::default().bg(Color::DarkGray).fg(Color::White));
+            if online
+                && index == state.selected
+                && area.width > 0
+                && let Some(cell) = frame.buffer_mut().cell_mut((content.x, area.y))
+            {
+                cell.set_char('│').set_fg(Color::Cyan);
             }
             visible.push(line);
         }
@@ -263,7 +267,7 @@ fn render_footer(
     } else if online && state.next.is_none() {
         Span::styled("End of timeline", muted)
     } else {
-        Span::styled("Drag text or double-click to select   Ctrl+Y Copy", muted)
+        Span::styled("Drag to select text   Ctrl+Y Copy", muted)
     };
     let mut lines = vec![Line::from(status)];
     let controls: &[&str] = if login_url.is_some() {
@@ -435,7 +439,9 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer.cell((2, 2)).unwrap().bg, Color::Reset);
-        assert_eq!(buffer.cell((2, 6)).unwrap().bg, Color::DarkGray);
+        assert_eq!(buffer.cell((2, 6)).unwrap().bg, Color::Reset);
+        assert_eq!(buffer.cell((0, 2)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((0, 6)).unwrap().symbol(), "│");
         let content = terminal.backend().to_string();
         assert!(content.contains("[Unlike]"));
         assert!(content.contains("[Unbookmark]"));
