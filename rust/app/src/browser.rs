@@ -1,3 +1,4 @@
+mod selection;
 mod state;
 mod view;
 mod web_login;
@@ -5,7 +6,7 @@ mod web_login;
 use std::{
     io::{self, IsTerminal as _},
     sync::{Arc, mpsc::TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossterm::{
@@ -29,6 +30,7 @@ use crate::{
 };
 
 use self::{
+    selection::{TextSelection, copy_to_clipboard},
     state::{Action, Load, State},
     view::{Click, Rendered},
 };
@@ -103,7 +105,10 @@ fn run(
     }
     let mut rendered = Rendered::default();
     let mut pressed = None;
+    let mut selection = TextSelection::default();
+    let mut selected_text = None;
     let mut dirty = true;
+    let mut mouse_dirty = false;
     loop {
         if let (Some(settings), Some(session)) = (&online, &login) {
             let result = match session.result.try_recv() {
@@ -165,21 +170,41 @@ fn run(
             }
         }
         if dirty {
+            // A layout change can move text or change which actions a row offers.
+            pressed = None;
+            selection = TextSelection::default();
+        }
+        if dirty || mouse_dirty {
             terminal
                 .draw(|frame| {
                     let login_url = login.as_ref().map(|session| session.url.as_str());
                     rendered = view::render(frame, title, &mut state, loader.is_some(), login_url);
+                    selected_text = selection.paint(frame.buffer_mut(), rendered.text_area);
                 })
                 .map_err(terminal_error)?;
-            // A new frame can move posts or change which actions a row offers.
-            pressed = None;
             dirty = false;
+            mouse_dirty = false;
         }
 
         if !event::poll(Duration::from_millis(80)).map_err(terminal_error)? {
             continue;
         }
         let input = event::read().map_err(terminal_error)?;
+        if let Event::Mouse(mouse) = input {
+            mouse_dirty = selection.handle_mouse(mouse, &rendered, Instant::now());
+        }
+        if let Event::Key(key) = input
+            && key.kind == KeyEventKind::Press
+            && key.code == KeyCode::Char('y')
+            && key.modifiers == KeyModifiers::CONTROL
+            && let Some(text) = &selected_text
+        {
+            if let Err(error) = copy_to_clipboard(text) {
+                state.message = Some(format!("Could not copy selected text: {error}"));
+                mouse_dirty = true;
+            }
+            continue;
+        }
         let clicked = mouse_click(&input, &rendered, &mut pressed);
         if matches!(input, Event::Resize(..)) {
             dirty = true;
@@ -193,7 +218,7 @@ fn run(
         let viewport = rendered.viewport;
         let action = if let Some(Click::Post { index, action }) = clicked {
             state.selected = index;
-            dirty = true;
+            mouse_dirty = true;
             action
         } else {
             action(input, viewport.height)
@@ -385,17 +410,77 @@ impl Drop for RestoreTerminal {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
 
     use crossterm::event::{KeyEvent, MouseEvent};
-    use ratatui::{Terminal, backend::TestBackend};
+    use ratatui::{Terminal, backend::TestBackend, style::Color};
     use serde_json::json;
 
     use super::{
         Action, Click, Event, KeyCode, KeyModifiers, Load, Loader, MouseButton, MouseEventKind,
-        Rendered, State, TimeStyle, action, edit_reply, mouse_click, view,
+        Rendered, State, TextSelection, TimeStyle, action, edit_reply, mouse_click, view,
     };
     use crate::feed::{Interaction, Request};
+
+    #[test]
+    fn mouse_selects_words_and_wide_text_across_rows() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.complete(
+            Load::Initial(None),
+            Ok((
+                vec![json!({"id":"1", "text":"alpha 你好\nsecond row"})],
+                None,
+            )),
+        );
+        let mut selection = TextSelection::default();
+        let mut paint = |terminal: &mut Terminal<TestBackend>, selection: &TextSelection| {
+            let mut rendered = Rendered::default();
+            let mut selected = None;
+            terminal
+                .draw(|frame| {
+                    rendered = view::render(frame, "Offline timeline", &mut state, false, None);
+                    selected = selection.paint(frame.buffer_mut(), rendered.text_area);
+                })
+                .unwrap();
+            (rendered, selected)
+        };
+        let (rendered, _) = paint(&mut terminal, &selection);
+        let now = Instant::now();
+        let mouse = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
+
+        selection.handle_mouse(mouse(down, 7, 4), &rendered, now);
+        selection.handle_mouse(mouse(drag, 9, 3), &rendered, now);
+        selection.handle_mouse(mouse(up, 9, 3), &rendered, now);
+        let (_, selected) = paint(&mut terminal, &selection);
+        assert_eq!(selected.as_deref(), Some("你好\nsecond"));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(8, 3)].bg, Color::LightCyan);
+        assert_eq!(buffer[(7, 3)].bg, Color::Reset);
+
+        selection.handle_mouse(mouse(down, 3, 3), &rendered, now);
+        selection.handle_mouse(mouse(up, 3, 3), &rendered, now);
+        let (_, selected) = paint(&mut terminal, &selection);
+        assert_eq!(selected, None);
+
+        let shortly_after = now + Duration::from_millis(100);
+        selection.handle_mouse(mouse(down, 3, 3), &rendered, shortly_after);
+        selection.handle_mouse(mouse(up, 3, 3), &rendered, shortly_after);
+        let (_, selected) = paint(&mut terminal, &selection);
+        assert_eq!(selected.as_deref(), Some("alpha"));
+        assert_eq!(terminal.backend().buffer()[(2, 3)].bg, Color::LightCyan);
+    }
 
     #[test]
     fn reply_input_is_modal_and_sends_only_on_enter() {

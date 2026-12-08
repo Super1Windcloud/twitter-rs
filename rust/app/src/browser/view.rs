@@ -35,6 +35,7 @@ pub(super) enum Click {
 #[derive(Default)]
 pub(super) struct Rendered {
     pub viewport: Viewport,
+    pub text_area: Rect,
     hits: Vec<(Rect, Click)>,
 }
 
@@ -182,6 +183,9 @@ pub(super) fn render(
             break;
         }
     }
+    if state.draft.is_none() && login_url.is_none() {
+        rendered.text_area = Rect::new(area.x, area.y, area.width, visible.len() as u16);
+    }
     frame.render_widget(Paragraph::new(visible), area);
     if let Some(draft) = &state.draft {
         render_reply(frame, editor.inner(margin), draft);
@@ -259,7 +263,7 @@ fn render_footer(
     } else if online && state.next.is_none() {
         Span::styled("End of timeline", muted)
     } else {
-        Span::raw("")
+        Span::styled("Drag text or double-click to select   Ctrl+Y Copy", muted)
     };
     let mut lines = vec![Line::from(status)];
     let controls: &[&str] = if login_url.is_some() {
