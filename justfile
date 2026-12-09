@@ -4,6 +4,10 @@ check:
     cargo clippy --locked --all-targets --all-features -- -D warnings
     cargo test --locked --all-features
 
+# Open the interactive timeline from an X browser tab.
+interactive:
+    cargo run --locked -- feed --from-browser --interactive
+
 # Bump, publish, commit the version files, and push the release. Use dry-run to preview.
 publish mode="release":
     #!/bin/sh
