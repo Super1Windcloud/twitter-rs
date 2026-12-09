@@ -107,7 +107,6 @@ fn run(
         .transpose()?;
     let mut login: Option<web_login::Session> = None;
     state.media = (online.is_some() || inbox.is_some()).then(MediaVisibility::default);
-    let mut images = state.media.map(|_| Images::start());
     terminal::enable_raw_mode().map_err(terminal_error)?;
     let _restore = RestoreTerminal;
     let mut stdout = io::stdout();
@@ -119,6 +118,7 @@ fn run(
         Hide
     )
     .map_err(terminal_error)?;
+    let mut images = state.media.map(|_| Images::start());
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout)).map_err(terminal_error)?;
 
     if online.is_some() && client::token().is_none() && matches!(web::credential_source(), Ok(None))

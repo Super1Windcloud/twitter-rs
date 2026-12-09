@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    images::{ImageRows, MediaVisibility, Preview, columns, preview_rows, previews},
+    images::{ImageRows, MediaVisibility, Preview, previews},
     state::{Action, Draft, REPLY_LIMIT, State},
 };
 
@@ -74,7 +74,7 @@ impl Rendered {
                 video: preview.video.map(str::to_owned),
                 post,
                 row,
-                area: Rect::new(area.x, area.y, columns(area.width), 1),
+                area: Rect::new(area.x, area.y, preview.columns(area.width), 1),
                 height,
             });
         }
@@ -461,9 +461,8 @@ pub(super) fn rows(
         );
     }
     if let Some(media) = media {
-        let width = columns(width as u16);
         for preview in previews(post, media) {
-            let height = preview_rows(width, preview.dimensions);
+            let height = preview.rows(width as u16);
             lines.extend((0..height).map(|row| PostRow::Image {
                 preview,
                 row,

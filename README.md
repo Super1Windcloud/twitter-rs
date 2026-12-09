@@ -4,7 +4,7 @@ A native Rust CLI for X. The executable is named `tweetctl` and runs without a P
 
 ## Install
 
-Install from crates.io with Rust 1.89 or later.
+Install from crates.io with Rust 1.90 or later.
 
 ```sh
 cargo install --locked tweetctl
@@ -72,7 +72,7 @@ Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling t
 
 Drag with the left mouse button to select timeline text. Press `Ctrl+Y` to copy the selection. Copy uses the macOS clipboard locally and requires terminal OSC 52 clipboard support on other systems.
 
-Online and browser timelines show thumbnails for post photos and video posters. The terminal draws previews with true-color characters, including in Zed's integrated terminal, or shaded characters with `NO_COLOR`. Previews load when they enter the viewport. The JSON-file timeline stays offline.
+Online and browser timelines load photos and video posters as they enter the viewport. `ratatui-image` detects Kitty, Sixel, or iTerm2 graphics where available and uses true-color half-blocks on terminals such as Zed. With `NO_COLOR`, previews use monochrome Braille dots. To enable color and graphics detection for one run, use `env -u NO_COLOR tweetctl`. The JSON-file timeline stays offline.
 
 A playable video can be previewed in its thumbnail area for up to 30 seconds at 10 fps. Click the video or press `v` to start a muted preview. Press `v` again to stop it. Scrolling the video out of view stops the preview. Video decoding uses `ffmpeg` from `PATH`.
 
