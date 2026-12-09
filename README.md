@@ -88,7 +88,7 @@ The interactive view requires a terminal. `--max` controls the requested batch s
 
 ### Read from a signed-in browser tab
 
-On macOS or Linux, run `tweetctl browser-setup` to prepare the extension and register the local bridge. The command prints the extension paths for Chrome and Firefox. In Chrome, open `chrome://extensions`, enable Developer mode, and choose **Load unpacked**. In Firefox, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the printed `manifest.json`. Firefox removes temporary add-ons when it restarts. If you move the `tweetctl` executable, run `tweetctl browser-setup` again.
+On macOS or Linux, run `tweetctl browser-setup` to prepare the extensions and register the local bridge. In Chrome, open `chrome://extensions`, enable Developer mode, and choose **Load unpacked** with `~/.twitter-cli/browser-extension`. In Firefox, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `~/.twitter-cli/browser-extension-firefox/manifest.json`. If Firefox already loaded the shared manifest, remove that temporary add-on and load the Firefox manifest. Firefox removes temporary add-ons when it restarts. If you move the `tweetctl` executable, run `tweetctl browser-setup` again.
 
 ```sh
 tweetctl feed --from-browser --interactive

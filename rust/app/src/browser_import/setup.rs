@@ -1,14 +1,43 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::{env, fs, io::Write as _};
+use std::{env, fs, io::Write as _, path::Path};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use serde_json::{Map, Value, json};
 
 use crate::error::{Error, Result};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) fn setup() -> Result<()> {
-    use serde_json::json;
+const EXTENSION_MANIFEST: &[u8] = include_bytes!("../../../../browser-extension/manifest.json");
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn firefox_manifest() -> Result<Vec<u8>> {
+    let mut manifest: Map<String, Value> =
+        serde_json::from_slice(EXTENSION_MANIFEST).map_err(|error| {
+            Error::api(format!(
+                "Could not read the bundled browser manifest: {error}"
+            ))
+        })?;
+    manifest.remove("key");
+    manifest.remove("minimum_chrome_version");
+    manifest.insert("background".into(), json!({"scripts": ["background.js"]}));
+    serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| Error::api(format!("Could not write the Firefox manifest: {error}")))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_extension(directory: &Path, manifest: &[u8]) -> Result<()> {
+    use super::local_error;
+    use crate::local::write_owner_only;
+
+    const BACKGROUND: &[u8] = include_bytes!("../../../../browser-extension/background.js");
+    write_owner_only(&directory.join("background.js"), BACKGROUND).map_err(local_error)?;
+    write_owner_only(&directory.join("manifest.json"), manifest).map_err(local_error)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn setup() -> Result<()> {
     use super::{CHROME_ORIGIN, FIREFOX_ID, HOST_MANIFEST, local_error};
-    use crate::local::{cache_directory, write_owner_only};
+    use crate::local::cache_directory;
 
     let cache = cache_directory()
         .ok_or_else(|| Error::api("Could not locate the home directory for browser setup."))?;
@@ -19,19 +48,11 @@ pub(crate) fn setup() -> Result<()> {
     let executable = executable
         .to_str()
         .ok_or_else(|| Error::input("The tweetctl executable path must be valid UTF-8."))?;
-    let extension = cache.join("browser-extension");
-    for (name, source) in [
-        (
-            "manifest.json",
-            include_bytes!("../../../../browser-extension/manifest.json").as_slice(),
-        ),
-        (
-            "background.js",
-            include_bytes!("../../../../browser-extension/background.js").as_slice(),
-        ),
-    ] {
-        write_owner_only(&extension.join(name), source).map_err(local_error)?;
-    }
+    let chrome_extension = cache.join("browser-extension");
+    let firefox_extension = cache.join("browser-extension-firefox");
+    let firefox_manifest = firefox_manifest()?;
+    write_extension(&chrome_extension, EXTENSION_MANIFEST)?;
+    write_extension(&firefox_extension, &firefox_manifest)?;
 
     #[cfg(target_os = "macos")]
     let (chrome, firefox) = (
@@ -67,11 +88,16 @@ pub(crate) fn setup() -> Result<()> {
     }
 
     let mut output = std::io::stdout().lock();
-    writeln!(output, "Chrome: Load unpacked from {}", extension.display()).map_err(local_error)?;
+    writeln!(
+        output,
+        "Chrome: Load unpacked from {}",
+        chrome_extension.display()
+    )
+    .map_err(local_error)?;
     writeln!(
         output,
         "Firefox: Load Temporary Add-on from {}",
-        extension.join("manifest.json").display()
+        firefox_extension.join("manifest.json").display()
     )
     .map_err(local_error)?;
     Ok(())
@@ -82,4 +108,27 @@ pub(crate) fn setup() -> Result<()> {
     Err(Error::usage(
         "Browser setup currently supports macOS and Linux.",
     ))
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::{EXTENSION_MANIFEST, Value, firefox_manifest, json};
+    use crate::browser_import::FIREFOX_ID;
+
+    #[test]
+    fn firefox_manifest_preserves_the_native_id_without_chrome_fields() {
+        let chrome: Value = serde_json::from_slice(EXTENSION_MANIFEST).unwrap();
+        let firefox: Value = serde_json::from_slice(&firefox_manifest().unwrap()).unwrap();
+
+        assert!(chrome["key"].as_str().is_some_and(|key| !key.is_empty()));
+        assert_eq!(chrome["background"]["service_worker"], "background.js");
+        assert!(firefox.get("key").is_none());
+        assert!(firefox.get("minimum_chrome_version").is_none());
+        assert_eq!(firefox["background"], json!({"scripts": ["background.js"]}));
+        assert_eq!(
+            firefox["browser_specific_settings"]["gecko"]["id"],
+            FIREFOX_ID
+        );
+        assert_eq!(firefox["permissions"], chrome["permissions"]);
+    }
 }
