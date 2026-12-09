@@ -22,7 +22,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::Value;
 
 use crate::{
-    browser_import::Inbox,
+    browser_import::{Inbox, Update},
     client::{self, Reaction},
     error::{Error, Result},
     feed::{Loader, Options, Response, Settings},
@@ -57,6 +57,13 @@ pub(crate) fn from_browser(time: TimeStyle, limit: Option<usize>) -> Result<()> 
     let mut state = State::new(time);
     state.message = Some("Click the Tweetctl extension in your X tab to import posts.".into());
     run("Browser timeline", state, None, None, Some(inbox))
+}
+
+#[derive(PartialEq, Eq)]
+enum BrowserPaging {
+    AwaitingTab,
+    Ready,
+    Loading,
 }
 
 pub(crate) fn online(
@@ -119,12 +126,27 @@ fn run(
     let mut selected_text = None;
     let mut dirty = true;
     let mut mouse_dirty = false;
+    let mut browser_paging = BrowserPaging::AwaitingTab;
     loop {
-        if let Some(waiting) = &inbox
-            && let Some(result) = waiting.poll()
-        {
-            inbox = None;
-            state.complete(Load::Initial(None), result.map(|posts| (posts, None)));
+        if let Some(update) = inbox.as_ref().and_then(Inbox::poll) {
+            match update {
+                Ok(Update::Posts(posts)) => {
+                    let added = state.append_posts(posts);
+                    state.message = (added == 0 && browser_paging == BrowserPaging::Loading)
+                        .then(|| "No new browser posts yet. Scroll down to retry.".into());
+                    browser_paging = BrowserPaging::Ready;
+                }
+                Ok(Update::Disconnected) => {
+                    state.message = Some(
+                        "Browser disconnected. Click Tweetctl in your X tab to reconnect.".into(),
+                    );
+                    browser_paging = BrowserPaging::AwaitingTab;
+                }
+                Err(error) => {
+                    inbox = None;
+                    state.message = Some(error.message);
+                }
+            }
             dirty = true;
         }
         if let (Some(settings), Some(session)) = (&online, &login) {
@@ -266,6 +288,19 @@ fn run(
                     let next = state.act(action, viewport, loader.is_some());
                     if let (Some(loader), Some(load)) = (&loader, next) {
                         state.start(loader, load);
+                    }
+                    if let Some(inbox) = &inbox
+                        && browser_paging == BrowserPaging::Ready
+                        && matches!(action, Action::Down(_) | Action::Bottom)
+                        && state.at_bottom(viewport)
+                    {
+                        match inbox.request_next() {
+                            Ok(()) => {
+                                browser_paging = BrowserPaging::Loading;
+                                state.message = Some("Loading more posts from your X tab…".into());
+                            }
+                            Err(error) => state.message = Some(error.message),
+                        }
                     }
                 }
             }

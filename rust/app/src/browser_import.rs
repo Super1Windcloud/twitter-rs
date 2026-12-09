@@ -8,9 +8,9 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,8 +29,9 @@ const FIREFOX_ID: &str = "browser-import@tweetctl.local";
 const REQUEST_FILE: &str = "waiting.json";
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_POSTS: usize = 50;
-const WAIT: Duration = Duration::from_secs(5 * 60);
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const PAGE_TIMEOUT: Duration = Duration::from_secs(25);
+const NEXT_PAGE: u8 = 1;
 const WAITING: &str = "Start `tweetctl feed --from-browser --interactive` before sending posts.";
 
 #[derive(Serialize, Deserialize)]
@@ -67,9 +68,14 @@ impl Drop for Lease {
 }
 
 pub(crate) struct Inbox {
-    result: Receiver<Result<Vec<Value>>>,
-    _cancel: Sender<()>,
+    result: Receiver<Result<Update>>,
+    next: SyncSender<()>,
     _lease: Lease,
+}
+
+pub(crate) enum Update {
+    Posts(Vec<Value>),
+    Disconnected,
 }
 
 impl Inbox {
@@ -88,7 +94,7 @@ impl Inbox {
             .map_err(local_error)?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => {
-                Error::input("Another tweetctl is waiting for browser posts.")
+                Error::input("Another tweetctl is already using browser import.")
             }
             TryLockError::Error(error) => local_error(error),
         })?;
@@ -112,26 +118,40 @@ impl Inbox {
         write_owner_only(&lease.descriptor, &descriptor).map_err(local_error)?;
 
         let (sender, result) = mpsc::channel();
-        let (cancel, cancelled) = mpsc::channel();
+        let (next, requests) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("tweetctl-browser-import".into())
             .spawn(move || {
-                let _ = sender.send(receive(listener, &request, limit, cancelled));
+                if let Err(error) = receive(
+                    listener,
+                    &request,
+                    limit.unwrap_or(MAX_POSTS),
+                    requests,
+                    &sender,
+                ) {
+                    let _ = sender.send(Err(error));
+                }
             })
             .map_err(local_error)?;
         Ok(Self {
             result,
-            _cancel: cancel,
+            next,
             _lease: lease,
         })
     }
 
-    pub(crate) fn poll(&self) -> Option<Result<Vec<Value>>> {
+    pub(crate) fn poll(&self) -> Option<Result<Update>> {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(Error::api("Browser import stopped."))),
         }
+    }
+
+    pub(crate) fn request_next(&self) -> Result<()> {
+        self.next
+            .try_send(())
+            .map_err(|_| Error::api("Browser import is unavailable."))
     }
 }
 
@@ -144,35 +164,34 @@ fn import_directory() -> Result<PathBuf> {
 fn receive(
     listener: TcpListener,
     request: &Request,
-    limit: Option<usize>,
-    cancelled: Receiver<()>,
-) -> Result<Vec<Value>> {
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline {
+    limit: usize,
+    requests: Receiver<()>,
+    updates: &mpsc::Sender<Result<Update>>,
+) -> Result<()> {
+    loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                if let Ok(Some(posts)) = receive_posts(&mut stream, request, limit) {
-                    return Ok(posts);
+                // Drop any request queued for a tab that just disconnected.
+                if matches!(requests.try_recv(), Err(TryRecvError::Disconnected)) {
+                    return Ok(());
+                }
+                if let Ok(Some(posts)) = attach(&mut stream, request) {
+                    serve_pages(stream, posts, limit, &requests, updates);
+                    if updates.send(Ok(Update::Disconnected)).is_err() {
+                        return Ok(());
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(local_error(error)),
         }
-        if cancelled.recv_timeout(Duration::from_millis(40)) != Err(mpsc::RecvTimeoutError::Timeout)
-        {
-            return Err(Error::api("Browser import cancelled."));
+        if requests.recv_timeout(Duration::from_millis(40)) == Err(RecvTimeoutError::Disconnected) {
+            return Ok(());
         }
     }
-    Err(Error::api(
-        "Browser import expired. Run the command again to retry.",
-    ))
 }
 
-fn receive_posts(
-    stream: &mut TcpStream,
-    request: &Request,
-    limit: Option<usize>,
-) -> io::Result<Option<Vec<Value>>> {
+fn attach(stream: &mut TcpStream, request: &Request) -> io::Result<Option<Vec<Value>>> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -184,14 +203,65 @@ fn receive_posts(
     }
     let posts = read_frame(stream)
         .ok()
-        .and_then(|body| parse_posts(&body, limit));
+        .and_then(|body| parse_posts(&body))
+        .filter(|posts| !posts.is_empty());
     stream.write_all(&[u8::from(posts.is_some())])?;
     Ok(posts)
 }
 
-fn parse_posts(body: &[u8], limit: Option<usize>) -> Option<Vec<Value>> {
+fn serve_pages(
+    mut stream: TcpStream,
+    posts: Vec<Value>,
+    limit: usize,
+    requests: &Receiver<()>,
+    updates: &mpsc::Sender<Result<Update>>,
+) {
+    let mut remaining = posts.into_iter();
+    loop {
+        if updates
+            .send(Ok(Update::Posts(remaining.by_ref().take(limit).collect())))
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            match requests.recv_timeout(Duration::from_millis(80)) {
+                Ok(()) => break,
+                Err(RecvTimeoutError::Timeout) if connection_open(&stream) => {}
+                _ => return,
+            }
+        }
+        if remaining.len() == 0 {
+            let Some(posts) = fetch_next(&mut stream) else {
+                return;
+            };
+            remaining = posts.into_iter();
+        }
+    }
+}
+
+fn connection_open(stream: &TcpStream) -> bool {
+    // There is no unsolicited data between requests. EOF means the tab detached.
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .is_ok()
+        && stream.peek(&mut [0]).is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        })
+}
+
+fn fetch_next(stream: &mut TcpStream) -> Option<Vec<Value>> {
+    stream.set_read_timeout(Some(PAGE_TIMEOUT)).ok()?;
+    stream.write_all(&[NEXT_PAGE]).ok()?;
+    parse_posts(&read_frame(stream).ok()?)
+}
+
+fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
     let Snapshot { posts } = serde_json::from_slice(body).ok()?;
-    if posts.is_empty() || posts.len() > MAX_POSTS {
+    if posts.len() > MAX_POSTS {
         return None;
     }
     let mut seen = HashSet::new();
@@ -223,7 +293,6 @@ fn parse_posts(body: &[u8], limit: Option<usize>) -> Option<Vec<Value>> {
             }));
         }
     }
-    timeline.truncate(limit.unwrap_or(MAX_POSTS));
     Some(timeline)
 }
 
@@ -240,24 +309,32 @@ pub(crate) fn native_host() -> Option<ExitCode> {
     if !chrome && !firefox {
         return None;
     }
-    let result = import_directory()
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    let connection = import_directory()
         .map_err(|_| WAITING)
-        .and_then(|directory| forward(&mut io::stdin().lock(), &directory));
-    let response = match result {
-        Ok(()) => json!({"ok": true}),
-        Err(message) => json!({"ok": false, "error": message}),
+        .and_then(|directory| connect(&mut input, &directory));
+    let result = match connection {
+        Ok(mut stream) => write_frame(&mut output, br#"{"ok":true}"#)
+            .and_then(|()| relay(&mut stream, &mut input, &mut output)),
+        Err(message) => write_frame(
+            &mut output,
+            json!({"ok": false, "error": message})
+                .to_string()
+                .as_bytes(),
+        ),
     };
-    let status = serde_json::to_vec(&response)
-        .ok()
-        .is_some_and(|body| write_frame(&mut io::stdout().lock(), &body).is_ok());
-    Some(if status {
+    Some(if result.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
 }
 
-fn forward(input: &mut impl Read, directory: &Path) -> std::result::Result<(), &'static str> {
+fn connect(
+    input: &mut impl Read,
+    directory: &Path,
+) -> std::result::Result<TcpStream, &'static str> {
     let body =
         read_frame(input).map_err(|_| "The browser sent an invalid or oversized snapshot.")?;
     let file = File::open(directory.join(REQUEST_FILE)).map_err(|_| WAITING)?;
@@ -282,10 +359,26 @@ fn forward(input: &mut impl Read, directory: &Path) -> std::result::Result<(), &
     let mut accepted = [0];
     stream.read_exact(&mut accepted).map_err(|_| lost)?;
     if accepted == [1] {
-        Ok(())
+        Ok(stream)
     } else {
         Err("The terminal rejected the snapshot. Reload the extension and try again.")
     }
+}
+
+fn relay(stream: &mut TcpStream, input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    stream.set_read_timeout(None)?;
+    let mut command = [0];
+    while stream.read(&mut command)? != 0 {
+        if command != [NEXT_PAGE] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid browser command",
+            ));
+        }
+        write_frame(output, br#"{"next":true}"#)?;
+        write_frame(stream, &read_frame(input)?)?;
+    }
+    Ok(())
 }
 
 fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -316,12 +409,12 @@ fn local_error(error: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{io::Read as _, time::Duration};
 
-    use super::{Inbox, REQUEST_FILE, WAITING, forward, json, write_frame};
+    use super::{Inbox, NEXT_PAGE, REQUEST_FILE, Update, WAITING, connect, json, write_frame};
 
     #[test]
-    fn imports_a_snapshot_after_rejecting_invalid_posts() {
+    fn loads_multiple_batches_on_one_browser_connection() {
         let root = tempfile::tempdir().unwrap();
         let inbox = Inbox::start_at(root.path(), Some(1)).unwrap();
         assert!(Inbox::start_at(root.path(), None).is_err());
@@ -332,7 +425,7 @@ mod tests {
             br#"{"posts":[{"id":"bad","handle":"demo","text":"invalid"}]}"#,
         )
         .unwrap();
-        assert!(forward(&mut invalid.as_slice(), root.path()).is_err());
+        assert!(connect(&mut invalid.as_slice(), root.path()).is_err());
 
         let mut snapshot = Vec::new();
         let posts = json!({"posts": [
@@ -340,12 +433,17 @@ mod tests {
             {"id":"43","handle":"another","text":"second post"},
         ]});
         write_frame(&mut snapshot, &serde_json::to_vec(&posts).unwrap()).unwrap();
-        forward(&mut snapshot.as_slice(), root.path()).unwrap();
-        let posts = inbox
-            .result
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
+        let mut browser = connect(&mut snapshot.as_slice(), root.path()).unwrap();
+        let update = || {
+            inbox
+                .result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+        };
+        let Update::Posts(posts) = update() else {
+            panic!("Expected the initial browser posts");
+        };
         assert_eq!(
             posts,
             vec![json!({
@@ -354,9 +452,41 @@ mod tests {
             })]
         );
 
+        inbox.request_next().unwrap();
+        let Update::Posts(posts) = update() else {
+            panic!("Expected the buffered post without scrolling the X tab");
+        };
+        assert_eq!(posts[0]["id"], "43");
+
+        for payload in [
+            br#"{"posts":[]}"#.as_slice(),
+            br#"{"posts":[{"id":"44","handle":"demo","text":"third post"}]}"#.as_slice(),
+        ] {
+            inbox.request_next().unwrap();
+            let mut command = [0];
+            browser.read_exact(&mut command).unwrap();
+            assert_eq!(command, [NEXT_PAGE]);
+            write_frame(&mut browser, payload).unwrap();
+            let Update::Posts(posts) = update() else {
+                panic!("Expected a response on the same browser connection");
+            };
+            if let Some(post) = posts.first() {
+                assert_eq!(post["id"], "44");
+            } else {
+                assert_eq!(payload, br#"{"posts":[]}"#);
+            }
+        }
+        drop(browser);
+        assert!(matches!(update(), Update::Disconnected));
+        let reconnected = connect(&mut snapshot.as_slice(), root.path()).unwrap();
+        assert!(matches!(update(), Update::Posts(_)));
+        drop(reconnected);
         drop(inbox);
         assert!(!root.path().join(REQUEST_FILE).exists());
-        assert_eq!(forward(&mut snapshot.as_slice(), root.path()), Err(WAITING));
+        assert_eq!(
+            connect(&mut snapshot.as_slice(), root.path()).unwrap_err(),
+            WAITING
+        );
         assert!(Inbox::start_at(root.path(), None).is_ok());
     }
 }

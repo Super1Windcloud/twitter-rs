@@ -156,7 +156,7 @@ pub(crate) struct FeedArgs {
     #[arg(long, conflicts_with_all = ["as_json", "as_yaml", "output_file"])]
     pub interactive: bool,
 
-    /// Show posts already loaded in the X tab you share from Chrome or Firefox.
+    /// Browse an X tab you connect from Chrome or Firefox and load more as you scroll.
     #[arg(
         long,
         requires = "interactive",

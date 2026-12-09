@@ -131,8 +131,7 @@ impl State {
                 self.replace(posts, next, cursor);
             }
             Load::Older(cursor) => {
-                let more = self.unseen(posts);
-                self.posts.extend(more);
+                self.append_posts(posts);
                 self.used_cursors.insert(cursor);
                 self.next =
                     next.filter(|value| !value.is_empty() && !self.used_cursors.contains(value));
@@ -184,6 +183,17 @@ impl State {
             .into_iter()
             .filter(|post| post_id(post).is_none_or(|id| self.ids.insert(id.to_owned())))
             .collect()
+    }
+
+    pub(super) fn append_posts(&mut self, posts: Vec<Value>) -> usize {
+        let more = self.unseen(posts);
+        let count = more.len();
+        self.posts.extend(more);
+        count
+    }
+
+    pub(super) fn at_bottom(&self, viewport: Viewport) -> bool {
+        self.top == self.bottom(viewport)
     }
 
     fn refresh_engagement(&mut self, fresh: &[Value]) {

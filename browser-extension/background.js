@@ -1,12 +1,15 @@
 const extension = globalThis.browser ?? globalThis.chrome;
+const actionTitle = 'Connect this X tab to Tweetctl';
+let connection = null;
 
-// This function is injected into the selected tab without access to this file's scope.
-function readPosts(expectedOrigin) {
-  if (location.origin !== expectedOrigin) {
-    return [];
+// This function runs in the authorized tab and cannot access the extension's scope.
+function readPosts(origin, path, seenIds, advance) {
+  if (location.origin !== origin || location.pathname + location.search !== path) {
+    return null;
   }
   const timeline = document.querySelector('main [data-testid="primaryColumn"]');
-  const posts = new Map();
+  const seen = new Set(seenIds);
+  const posts = [];
   for (const article of timeline?.querySelectorAll('article[data-testid="tweet"]') ?? []) {
     const time = article.querySelector('time[datetime]');
     const link = time?.closest('a[href]');
@@ -15,55 +18,138 @@ function readPosts(expectedOrigin) {
     }
     const url = new URL(link.href);
     const status = /^\/([a-zA-Z0-9_]{1,15})\/status\/([0-9]{1,20})\/?$/.exec(url.pathname);
-    if (url.origin !== expectedOrigin || !status || posts.has(status[2])) {
+    if (url.origin !== origin || !status || seen.has(status[2])) {
       continue;
     }
-    const text = article.querySelector('[data-testid="tweetText"]')?.innerText ?? '';
-    posts.set(status[2], {
+    seen.add(status[2]);
+    posts.push({
       id: status[2],
       handle: status[1],
-      text,
+      text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
       timestamp: time.dateTime,
     });
-    if (posts.size === 50) {
+    if (posts.length === 50) {
       break;
     }
   }
-  return [...posts.values()];
+  if (advance && posts.length === 0) {
+    window.scrollBy({top: Math.max(1, Math.floor(window.innerHeight * 0.7)), behavior: 'instant'});
+  }
+  return posts;
 }
 
-extension.action.onClicked.addListener(async (tab) => {
+async function readPage(session, advance = false) {
+  const [page] = await extension.scripting.executeScript({
+    target: {tabId: session.tabId},
+    func: readPosts,
+    args: [session.url.origin, session.url.pathname + session.url.search, session.seenIds, advance],
+  });
+  if (!Array.isArray(page?.result)) {
+    throw new Error('The X tab changed. Click Tweetctl to connect it again.');
+  }
+  return page.result;
+}
+
+async function loadNextPage(session) {
+  // Read newly mounted posts before each small scroll so virtualized cards are not skipped.
+  for (let attempt = 0; attempt <= 14; attempt++) {
+    if (connection !== session) {
+      return [];
+    }
+    const posts = await readPage(session, attempt > 0 && attempt <= 10);
+    if (posts.length || attempt === 14) {
+      return posts;
+    }
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
+}
+
+async function badge(tabId, text, title) {
+  try {
+    await extension.action.setBadgeText({tabId, text});
+    await extension.action.setTitle({tabId, title});
+  } catch {
+    // A tab can close while feedback is being updated.
+  }
+}
+
+function disconnect(session) {
+  if (connection === session) {
+    connection = null;
+    session.port.disconnect();
+  }
+}
+
+function sendPage(session, posts) {
+  if (connection === session) {
+    session.port.postMessage({posts});
+    session.seenIds = session.seenIds.concat(posts.map(post => post.id)).slice(-500);
+  }
+}
+
+async function connectTab(tab) {
   const tabId = tab.id;
-  if (tabId === undefined) {
+  if (tabId === undefined || connection) {
     return;
   }
+  let session;
   try {
-    const origin = tab.url ? new URL(tab.url).origin : '';
-    if (origin !== 'https://x.com' && origin !== 'https://twitter.com') {
+    const url = tab.url ? new URL(tab.url) : null;
+    if (url?.origin !== 'https://x.com' && url?.origin !== 'https://twitter.com') {
       throw new Error('Open your X timeline and try again.');
     }
-    const [page] = await extension.scripting.executeScript({
-      target: {tabId},
-      func: readPosts,
-      args: [origin],
+    const port = extension.runtime.connectNative('com.tweetctl.browser_import');
+    session = {tabId, url, port, seenIds: []};
+    connection = session;
+    let attached = false;
+    port.onDisconnect.addListener(() => {
+      const reason = extension.runtime.lastError?.message || port.error?.message;
+      if (connection === session) {
+        connection = null;
+        if (attached) {
+          void badge(tabId, '', actionTitle);
+        } else {
+          void badge(tabId, '!', reason ?? 'Could not connect to Tweetctl. Check browser-setup and start the terminal timeline.');
+        }
+      }
     });
-    const posts = page?.result;
-    if (!posts?.length) {
+    port.onMessage.addListener(async (message) => {
+      try {
+        if (message.ok) {
+          attached = true;
+          await badge(tabId, 'OK', 'Connected. Scroll in Tweetctl to load more posts.');
+        } else if (message.next && attached) {
+          sendPage(session, await loadNextPage(session));
+        } else {
+          throw new Error(message.error ?? 'Tweetctl rejected the browser connection.');
+        }
+      } catch (error) {
+        disconnect(session);
+        await badge(tabId, '!', error.message);
+      }
+    });
+    const posts = await readPage(session);
+    if (!posts.length) {
       throw new Error('No posts found. Wait for your X timeline to load and try again.');
     }
-    let response;
-    try {
-      response = await extension.runtime.sendNativeMessage('com.tweetctl.browser_import', {posts});
-    } catch {
-      throw new Error('Could not reach Tweetctl. Run tweetctl browser-setup again and reload the extension.');
-    }
-    if (!response?.ok) {
-      throw new Error(response?.error ?? 'Tweetctl did not accept the posts.');
-    }
-    await extension.action.setBadgeText({tabId, text: 'OK'});
-    await extension.action.setTitle({tabId, title: `Sent ${posts.length} loaded posts to Tweetctl`});
+    sendPage(session, posts);
   } catch (error) {
-    await extension.action.setBadgeText({tabId, text: '!'});
-    await extension.action.setTitle({tabId, title: error.message});
+    if (session) {
+      disconnect(session);
+    }
+    await badge(tabId, '!', error.message);
+  }
+}
+
+extension.action.onClicked.addListener(connectTab);
+extension.tabs.onRemoved.addListener((tabId) => {
+  if (connection?.tabId === tabId) {
+    disconnect(connection);
+  }
+});
+extension.tabs.onUpdated.addListener((tabId, change) => {
+  if (connection?.tabId === tabId && change.status === 'loading') {
+    disconnect(connection);
+    void badge(tabId, '', actionTitle);
   }
 });
