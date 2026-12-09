@@ -24,6 +24,22 @@ const MAX_ROWS: u16 = 18;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PREVIEWS: usize = 96;
 
+/// Controls which media previews the timeline displays.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MediaVisibility {
+    pub images: bool,
+    pub videos: bool,
+}
+
+impl Default for MediaVisibility {
+    fn default() -> Self {
+        Self {
+            images: true,
+            videos: true,
+        }
+    }
+}
+
 pub(super) struct ImageRows {
     pub poster: Option<String>,
     pub video: Option<String>,
@@ -155,21 +171,24 @@ pub(super) fn preview_rows(columns: u16, dimensions: Option<(u32, u32)>) -> u16 
     rows.min(u64::from(MAX_ROWS)) as u16
 }
 
-pub(super) fn previews(post: &Value) -> impl Iterator<Item = Preview<'_>> {
+pub(super) fn previews(
+    post: &Value,
+    visibility: MediaVisibility,
+) -> impl Iterator<Item = Preview<'_>> {
     post["media"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|item| {
+        .filter_map(move |item| {
             let (poster, video) = match item["type"].as_str()? {
-                "photo" => (item["url"].as_str(), None),
-                "video" | "animated_gif" => (
+                "photo" if visibility.images => (item["url"].as_str(), None),
+                "video" | "animated_gif" if visibility.videos => (
                     item["posterUrl"].as_str(),
                     item["url"].as_str().filter(|url| source_url(url).is_some()),
                 ),
                 _ => return None,
             };
-            let poster = poster.filter(|url| media_url(url).is_some());
+            let poster = poster.filter(|url| visibility.images && media_url(url).is_some());
             if poster.is_none() && video.is_none() {
                 return None;
             }

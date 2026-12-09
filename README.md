@@ -76,6 +76,8 @@ Online and browser timelines show thumbnails for post photos and video posters. 
 
 A playable video can be previewed in its thumbnail area for up to 30 seconds at 10 fps. Click the video or press `v` to start a muted preview. Press `v` again to stop it. Scrolling the video out of view stops the preview. Video decoding uses `ffmpeg` from `PATH`.
 
+Press `i` to toggle photos and video posters. Playable videos keep a play prompt when images are hidden. Press `Shift+V` to toggle video previews and their posters and stop any active playback when hiding them. The timeline header shows both settings for the current session.
+
 In an online timeline, click a post or use `Tab` / `Shift+Tab` to select it. Click the `[Like]`, `[Bookmark]`, and `[Reply]` buttons under each post, or use `f`, `b`, and `c`. When the current state is known, clicking `[Unlike]` or `[Unbookmark]` reverses it. Use `F` / `B` to remove a like or bookmark explicitly when the state is unknown. OAuth timeline responses may omit your previous like and bookmark state. In the reply editor, click `[Send]` or `[Cancel]`, or press `Enter` or `Esc`. Use `Alt+Enter` for a new line. A failed reply keeps the draft open.
 
 Interactive actions use the same account as the timeline. Web sessions use X web requests. OAuth sessions need `like.write`, `bookmark.write`, and `tweet.write` for the respective actions. [X OAuth scope reference](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping)
@@ -111,9 +113,9 @@ Cargo tests cover the executable, exported JSON compatibility, response fixtures
 
 ### Release
 
-Sign in to crates.io with `cargo login` if needed, then run `just publish` from the repository root. Cargo checks that the package files are clean before the recipe increments the patch version in `Cargo.toml`, updates `Cargo.lock`, and runs `just check`. After a successful upload, commit the two version files.
+Sign in to crates.io with `cargo login` if needed, then run `just publish` from a branch with a remote upstream. The recipe checks package cleanliness and the push target, increments the patch version in `Cargo.toml`, updates `Cargo.lock`, and runs `just check`. After the upload succeeds it commits `Cargo.toml` and `Cargo.lock` and pushes the release commit to the current branch's upstream.
 
-Use `just publish dry-run` to validate and package the next version without uploading. A dry run or failed release restores the original version files.
+Use `just publish dry-run` to validate and package the next version. A dry run restores the original version files and skips Git commits and pushes. A failure before a successful upload restores the version files. If the upload succeeds and the commit or push fails, the new version is retained. Complete the Git step directly to finish that release.
 
 ## 中文
 

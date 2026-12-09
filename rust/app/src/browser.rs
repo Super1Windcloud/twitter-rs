@@ -33,7 +33,7 @@ use crate::{
 };
 
 use self::{
-    images::Images,
+    images::{Images, MediaVisibility},
     selection::{TextSelection, copy_to_clipboard},
     state::{Action, Load, State},
     video::Playback,
@@ -106,8 +106,8 @@ fn run(
         .map(|settings| Loader::start(Arc::clone(settings), None))
         .transpose()?;
     let mut login: Option<web_login::Session> = None;
-    state.show_images = online.is_some() || inbox.is_some();
-    let mut images = state.show_images.then(Images::start);
+    state.media = (online.is_some() || inbox.is_some()).then(MediaVisibility::default);
+    let mut images = state.media.map(|_| Images::start());
     terminal::enable_raw_mode().map_err(terminal_error)?;
     let _restore = RestoreTerminal;
     let mut stdout = io::stdout();
@@ -178,8 +178,9 @@ fn run(
                         } else {
                             "For You"
                         };
-                        state = State::new(state.time);
-                        state.show_images = images.is_some();
+                        let mut replacement_state = State::new(state.time);
+                        replacement_state.media = state.media;
+                        state = replacement_state;
                         state.start(&replacement, Load::Initial(None));
                         loader = Some(replacement);
                     }
@@ -343,8 +344,15 @@ fn run(
                     }
                     Err(error) => state.message = Some(error.message),
                 }
-            } else if state.show_images {
-                state.message = Some("No playable video in view.".into());
+            } else if let Some(media) = state.media {
+                state.message = Some(
+                    if media.videos {
+                        "No playable video in view."
+                    } else {
+                        "Videos are hidden. Press Shift+V to show them."
+                    }
+                    .into(),
+                );
             }
             mouse_dirty = true;
             continue;
@@ -498,6 +506,8 @@ fn action(event: Event, height: usize) -> Option<Action> {
                         'b' => Some(Action::React(Reaction::Bookmark)),
                         'B' => Some(Action::React(Reaction::Unbookmark)),
                         'c' => Some(Action::Reply),
+                        'i' => Some(Action::ToggleImages),
+                        'V' => Some(Action::ToggleVideos),
                         _ => None,
                     }
                 }
@@ -568,6 +578,65 @@ mod tests {
         Rendered, State, TextSelection, TimeStyle, action, edit_reply, mouse_click, view,
     };
     use crate::feed::{Interaction, Request};
+
+    #[test]
+    fn media_shortcuts_independently_update_previews_and_mouse_targets() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.media = Some(Default::default());
+        state.complete(
+            Load::Initial(None),
+            Ok((
+                vec![json!({"id": "1", "text": "Media post", "media": [
+                    {"type": "photo", "url": "https://pbs.twimg.com/media/photo.jpg", "width": 800, "height": 50},
+                    {"type": "video", "url": "https://video.twimg.com/video.mp4", "posterUrl": "https://pbs.twimg.com/media/poster.jpg", "width": 800, "height": 50},
+                    {"type": "video", "posterUrl": "https://pbs.twimg.com/media/poster-only.jpg", "width": 800, "height": 50},
+                    {"type": "animated_gif", "url": "https://video.twimg.com/gif.mp4", "width": 800, "height": 50}
+                ]})],
+                None,
+            )),
+        );
+        let mut redraw = |state: &mut State| {
+            let mut rendered = Rendered::default();
+            terminal
+                .draw(|frame| rendered = view::render(frame, "Timeline", state, false, None))
+                .unwrap();
+            rendered
+        };
+        let press = |state: &mut State, rendered: &Rendered, key, modifiers| {
+            let input = Event::Key(KeyEvent::new(KeyCode::Char(key), modifiers));
+            let action = action(input, rendered.viewport.height).unwrap();
+            assert!(state.act(action, rendered.viewport, false).is_none());
+        };
+
+        let rendered = redraw(&mut state);
+        assert_eq!(rendered.images.len(), 4);
+        assert!(rendered.images[1].poster.is_some());
+
+        press(&mut state, &rendered, 'i', KeyModifiers::NONE);
+        let rendered = redraw(&mut state);
+        assert_eq!(rendered.images.len(), 2);
+        let video = &rendered.images[0];
+        assert!(video.poster.is_none());
+        let (column, row) = (video.area.x, video.area.y);
+        assert_eq!(rendered.target(column, row), Some(Click::Video(0)));
+
+        press(&mut state, &rendered, 'V', KeyModifiers::SHIFT);
+        let rendered = redraw(&mut state);
+        assert!(rendered.images.is_empty());
+        assert_eq!(rendered.target(column, row), None);
+
+        press(&mut state, &rendered, 'i', KeyModifiers::NONE);
+        let rendered = redraw(&mut state);
+        assert_eq!(rendered.images.len(), 1);
+        assert!(rendered.images[0].video.is_none());
+
+        press(&mut state, &rendered, 'V', KeyModifiers::SHIFT);
+        let rendered = redraw(&mut state);
+        assert_eq!(rendered.images.len(), 4);
+        let header = terminal.backend().to_string();
+        assert!(header.contains("i Images on   V Videos on"));
+    }
 
     #[test]
     fn mouse_selects_wide_text_across_rows_only_on_drag() {

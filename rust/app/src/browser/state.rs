@@ -10,7 +10,10 @@ use crate::{
     text::tweet_weighted_length,
 };
 
-use super::view::{self, Viewport};
+use super::{
+    images::MediaVisibility,
+    view::{self, Viewport},
+};
 
 #[derive(Debug, Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Position {
@@ -28,6 +31,8 @@ pub(super) enum Action {
     NextPost,
     Refresh,
     WebLogin,
+    ToggleImages,
+    ToggleVideos,
     React(Reaction),
     Reply,
     Quit,
@@ -71,7 +76,7 @@ pub(super) struct State {
     pub top: Position,
     pub selected: usize,
     pub time: TimeStyle,
-    pub show_images: bool,
+    pub media: Option<MediaVisibility>,
     pub pending: Option<Load>,
     pub writing: Option<&'static str>,
     pub draft: Option<Draft>,
@@ -90,7 +95,7 @@ impl State {
             top: Position::default(),
             selected: 0,
             time,
-            show_images: false,
+            media: None,
             pending: None,
             writing: None,
             draft: None,
@@ -401,6 +406,16 @@ impl State {
             Action::Refresh if can_load => {
                 load = Some(self.retry.take().unwrap_or(Load::Refresh));
             }
+            Action::ToggleImages => {
+                if let Some(media) = &mut self.media {
+                    media.images = !media.images;
+                }
+            }
+            Action::ToggleVideos => {
+                if let Some(media) = &mut self.media {
+                    media.videos = !media.videos;
+                }
+            }
             _ => {}
         }
 
@@ -496,7 +511,7 @@ impl State {
     }
 
     pub(super) fn post_rows<'a>(&self, post: &'a Value, width: usize) -> Vec<view::PostRow<'a>> {
-        view::rows(post, width, self.time, self.show_images)
+        view::rows(post, width, self.time, self.media)
     }
 }
 

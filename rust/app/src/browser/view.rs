@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    images::{ImageRows, Preview, columns, preview_rows, previews},
+    images::{ImageRows, MediaVisibility, Preview, columns, preview_rows, previews},
     state::{Action, Draft, REPLY_LIMIT, State},
 };
 
@@ -157,21 +157,30 @@ pub(super) fn render(
     state.clamp_top(viewport);
 
     let count = state.posts.len();
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                title,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("   {count} loaded"),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ])),
-        header.inner(margin),
-    );
+    let mut heading = vec![Line::from(vec![
+        Span::styled(
+            title,
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("   {count} loaded"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])];
+    if let Some(media) = state.media
+        && state.draft.is_none()
+        && login_url.is_none()
+    {
+        let images = if media.images { "on" } else { "off" };
+        let videos = if media.videos { "on" } else { "off" };
+        heading.push(Line::styled(
+            format!("i Images {images}   V Videos {videos}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    frame.render_widget(Paragraph::new(heading), header.inner(margin));
 
     let mut visible = Vec::with_capacity(viewport.height);
     let selecting = online && state.draft.is_none() && login_url.is_none();
@@ -396,7 +405,7 @@ pub(super) fn rows(
     post: &Value,
     width: usize,
     time: TimeStyle,
-    show_images: bool,
+    media: Option<MediaVisibility>,
 ) -> Vec<PostRow<'_>> {
     let author = &post["author"];
     let handle = one_line(text(author, "screenName"));
@@ -451,9 +460,9 @@ pub(super) fn rows(
                 }),
         );
     }
-    if show_images {
+    if let Some(media) = media {
         let width = columns(width as u16);
-        for preview in previews(post) {
+        for preview in previews(post, media) {
             let height = preview_rows(width, preview.dimensions);
             lines.extend((0..height).map(|row| PostRow::Image {
                 preview,
@@ -496,7 +505,7 @@ mod tests {
     fn preview_rows_scroll_with_the_post_and_clip_to_the_viewport() {
         let mut terminal = Terminal::new(TestBackend::new(24, 9)).unwrap();
         let mut state = State::new(TimeStyle::Relative);
-        state.show_images = true;
+        state.media = Some(Default::default());
         state.complete(Load::Initial(None), Ok((vec![json!({
             "id":"1", "text":"Video post", "media":[{
                 "type":"video", "url":"https://video.twimg.com/tweet_video/demo.mp4",
