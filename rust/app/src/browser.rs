@@ -1,3 +1,4 @@
+mod images;
 mod selection;
 mod state;
 mod view;
@@ -31,6 +32,7 @@ use crate::{
 };
 
 use self::{
+    images::Images,
     selection::{TextSelection, copy_to_clipboard},
     state::{Action, Load, State},
     view::{Click, Rendered},
@@ -99,6 +101,8 @@ fn run(
         .map(|settings| Loader::start(Arc::clone(settings), None))
         .transpose()?;
     let mut login: Option<web_login::Session> = None;
+    state.show_images = online.is_some() || inbox.is_some();
+    let mut images = state.show_images.then(Images::start);
     terminal::enable_raw_mode().map_err(terminal_error)?;
     let _restore = RestoreTerminal;
     let mut stdout = io::stdout();
@@ -169,6 +173,7 @@ fn run(
                             "For You"
                         };
                         state = State::new(state.time);
+                        state.show_images = images.is_some();
                         state.start(&replacement, Load::Initial(None));
                         loader = Some(replacement);
                     }
@@ -213,12 +218,16 @@ fn run(
             pressed = None;
             selection = TextSelection::default();
         }
-        if dirty || mouse_dirty {
+        let image_dirty = images.as_mut().is_some_and(Images::poll);
+        if dirty || mouse_dirty || image_dirty {
             terminal
                 .draw(|frame| {
                     let login_url = login.as_ref().map(|session| session.url.as_str());
                     rendered = view::render(frame, title, &mut state, loader.is_some(), login_url);
                     selected_text = selection.paint(frame.buffer_mut(), rendered.text_area);
+                    if let Some(images) = &mut images {
+                        images.paint(frame.buffer_mut(), &rendered.images);
+                    }
                 })
                 .map_err(terminal_error)?;
             dirty = false;

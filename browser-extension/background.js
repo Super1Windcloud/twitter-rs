@@ -22,11 +22,31 @@ function readPosts(origin, path, seenIds, advance) {
       continue;
     }
     seen.add(status[2]);
+    const images = new Map();
+    for (const element of article.querySelectorAll('img[src*="pbs.twimg.com/media/"], [data-testid="tweetPhoto"] img, [data-testid="videoPlayer"] img, video[poster]')) {
+      const source = element.poster || element.currentSrc || element.src;
+      if (!source?.startsWith('https://pbs.twimg.com/')) {
+        continue;
+      }
+      const image = new URL(source);
+      if (!/^\/(media|ext_tw_video_thumb|tweet_video_thumb|amplify_video_thumb)\//.test(image.pathname)) {
+        continue;
+      }
+      images.set(image.pathname, {
+        url: image.href,
+        width: element.naturalWidth || element.videoWidth || 0,
+        height: element.naturalHeight || element.videoHeight || 0,
+      });
+      if (images.size === 4) {
+        break;
+      }
+    }
     posts.push({
       id: status[2],
       handle: status[1],
       text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
       timestamp: time.dateTime,
+      images: [...images.values()],
     });
     if (posts.length === 50) {
       break;

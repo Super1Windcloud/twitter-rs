@@ -14,7 +14,10 @@ use crate::{
     text::tweet_weighted_length,
 };
 
-use super::state::{Action, Draft, REPLY_LIMIT, State};
+use super::{
+    images::{ImageRows, columns, preview_rows, previews},
+    state::{Action, Draft, REPLY_LIMIT, State},
+};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Viewport {
@@ -36,6 +39,7 @@ pub(super) enum Click {
 pub(super) struct Rendered {
     pub viewport: Viewport,
     pub text_area: Rect,
+    pub images: Vec<ImageRows>,
     hits: Vec<(Rect, Click)>,
 }
 
@@ -45,6 +49,23 @@ impl Rendered {
         self.hits
             .iter()
             .find_map(|(area, target)| area.contains(position).then_some(*target))
+    }
+
+    fn image_row(&mut self, area: Rect, url: &str, row: u16, height: u16) {
+        if let Some(last) = self.images.last_mut()
+            && last.url == url
+            && last.area.bottom() == area.y
+            && last.row + last.area.height == row
+        {
+            last.area.height += 1;
+        } else {
+            self.images.push(ImageRows {
+                url: url.into(),
+                row,
+                area: Rect::new(area.x, area.y, columns(area.width), 1),
+                height,
+            });
+        }
     }
 
     fn buttons(
@@ -82,8 +103,9 @@ impl Rendered {
     }
 }
 
-pub(super) enum PostRow {
+pub(super) enum PostRow<'a> {
     Text(Line<'static>),
+    Image { url: &'a str, row: u16, height: u16 },
     Engagement,
     Gap,
 }
@@ -144,7 +166,8 @@ pub(super) fn render(
         } else {
             0
         };
-        for row in rows(post, viewport.width, state.time)
+        for row in state
+            .post_rows(post, viewport.width)
             .into_iter()
             .skip(skip)
             .take(viewport.height - visible.len())
@@ -152,6 +175,10 @@ pub(super) fn render(
             let area = Rect::new(area.x, area.y + visible.len() as u16, area.width, 1);
             let line = match row {
                 PostRow::Text(line) => line,
+                PostRow::Image { url, row, height } => {
+                    rendered.image_row(area, url, row, height);
+                    Line::default()
+                }
                 PostRow::Engagement if online => {
                     let buttons = post_buttons(post, index, area.width);
                     let mut line = rendered.buttons(area, &buttons, actions_enabled);
@@ -336,7 +363,12 @@ fn render_reply(frame: &mut Frame<'_>, area: Rect, draft: &Draft) {
     );
 }
 
-pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<PostRow> {
+pub(super) fn rows(
+    post: &Value,
+    width: usize,
+    time: TimeStyle,
+    show_images: bool,
+) -> Vec<PostRow<'_>> {
     let author = &post["author"];
     let handle = one_line(text(author, "screenName"));
     let timestamp = one_line(&format_time(text(post, "createdAt"), time));
@@ -390,6 +422,13 @@ pub(super) fn rows(post: &Value, width: usize, time: TimeStyle) -> Vec<PostRow> 
                 }),
         );
     }
+    if show_images {
+        let width = columns(width as u16);
+        for (url, dimensions) in previews(post) {
+            let height = preview_rows(width, dimensions);
+            lines.extend((0..height).map(|row| PostRow::Image { url, row, height }));
+        }
+    }
     lines.extend([PostRow::Engagement, PostRow::Gap]);
     lines
 }
@@ -419,6 +458,38 @@ mod tests {
 
     use super::{Click, Rendered, State, TimeStyle, render};
     use crate::browser::state::{Action, Load};
+
+    #[test]
+    fn preview_rows_scroll_with_the_post_and_clip_to_the_viewport() {
+        let mut terminal = Terminal::new(TestBackend::new(24, 9)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.show_images = true;
+        state.complete(Load::Initial(None), Ok((vec![json!({
+            "id":"1", "text":"Image post", "media":[{
+                "type":"photo", "url":"https://pbs.twimg.com/media/demo.jpg", "width":800, "height":1200,
+            }],
+        })], None)));
+        let mut rendered = Rendered::default();
+        terminal
+            .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
+            .unwrap();
+        let [image] = rendered.images.as_slice() else {
+            panic!("Expected a visible image preview");
+        };
+        assert_eq!(image.area.y, 4);
+        assert_eq!(image.area.bottom(), 7);
+        assert_eq!(image.row, 0);
+        state.act(Action::Down(4), rendered.viewport, false);
+        terminal
+            .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
+            .unwrap();
+        let [image] = rendered.images.as_slice() else {
+            panic!("Expected the scrolled image preview");
+        };
+        assert_eq!(image.area.y, 2);
+        assert_eq!(image.area.bottom(), 7);
+        assert_eq!(image.row, 2);
+    }
 
     #[test]
     fn selected_post_and_reply_target_are_visible_in_the_terminal() {

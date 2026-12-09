@@ -54,6 +54,16 @@ struct Post {
     handle: String,
     text: String,
     timestamp: Option<String>,
+    #[serde(default)]
+    images: Vec<ImportedImage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedImage {
+    url: String,
+    width: u32,
+    height: u32,
 }
 
 struct Lease {
@@ -285,12 +295,19 @@ fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
                 .as_deref()
                 .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
                 .map(|date| date.format("%a %b %d %H:%M:%S %z %Y").to_string());
-            timeline.push(json!({
+            let mut post_data = json!({
                 "id": post.id,
                 "author": { "screenName": post.handle },
                 "text": post.text,
                 "createdAt": created_at,
-            }));
+            });
+            if !post.images.is_empty() {
+                let media: Vec<_> = post.images.into_iter().take(4).map(|image| json!({
+                    "type": "photo", "url": image.url, "width": image.width, "height": image.height,
+                })).collect();
+                post_data["media"] = json!(media);
+            }
+            timeline.push(post_data);
         }
     }
     Some(timeline)
@@ -429,7 +446,8 @@ mod tests {
 
         let mut snapshot = Vec::new();
         let posts = json!({"posts": [
-            {"id":"42","handle":"demo","text":"浏览器 👋\nnext line","timestamp":"2026-12-08T10:30:00.000Z"},
+            {"id":"42","handle":"demo","text":"浏览器 👋\nnext line","timestamp":"2026-12-08T10:30:00.000Z",
+                "images":[{"url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}]},
             {"id":"43","handle":"another","text":"second post"},
         ]});
         write_frame(&mut snapshot, &serde_json::to_vec(&posts).unwrap()).unwrap();
@@ -449,6 +467,7 @@ mod tests {
             vec![json!({
                 "id":"42", "author":{"screenName":"demo"}, "text":"浏览器 👋\nnext line",
                 "createdAt":"Tue Dec 08 10:30:00 +0000 2026",
+                "media":[{"type":"photo","url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}],
             })]
         );
 

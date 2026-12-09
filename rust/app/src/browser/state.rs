@@ -71,6 +71,7 @@ pub(super) struct State {
     pub top: Position,
     pub selected: usize,
     pub time: TimeStyle,
+    pub show_images: bool,
     pub pending: Option<Load>,
     pub writing: Option<&'static str>,
     pub draft: Option<Draft>,
@@ -89,6 +90,7 @@ impl State {
             top: Position::default(),
             selected: 0,
             time,
+            show_images: false,
             pending: None,
             writing: None,
             draft: None,
@@ -402,7 +404,7 @@ impl State {
         self.top.line = self
             .top
             .line
-            .min(view::rows(post, viewport.width, self.time).len() - 1);
+            .min(self.post_rows(post, viewport.width).len() - 1);
         let bottom = self.bottom(viewport);
         self.top = self.top.min(bottom);
         if self.selected < self.top.post || self.selected_below_viewport(viewport) {
@@ -420,7 +422,7 @@ impl State {
         };
         let mut rows = 0;
         for post in preceding {
-            rows += view::rows(post, viewport.width, self.time).len();
+            rows += self.post_rows(post, viewport.width).len();
             if rows.saturating_sub(self.top.line) >= viewport.height {
                 return true;
             }
@@ -431,7 +433,7 @@ impl State {
     fn bottom(&self, viewport: Viewport) -> Position {
         let mut remaining = viewport.height.max(1);
         for (index, post) in self.posts.iter().enumerate().rev() {
-            let height = view::rows(post, viewport.width, self.time).len();
+            let height = self.post_rows(post, viewport.width).len();
             if height >= remaining {
                 return Position {
                     post: index,
@@ -451,7 +453,7 @@ impl State {
             remaining -= from_post;
             if remaining > 0 && self.top.post > 0 {
                 self.top.post -= 1;
-                self.top.line = view::rows(&self.posts[self.top.post], width, self.time).len() - 1;
+                self.top.line = self.post_rows(&self.posts[self.top.post], width).len() - 1;
                 remaining -= 1;
             }
         }
@@ -463,7 +465,7 @@ impl State {
             let end = if self.top.post == bottom.post {
                 bottom.line
             } else {
-                view::rows(&self.posts[self.top.post], width, self.time).len() - 1
+                self.post_rows(&self.posts[self.top.post], width).len() - 1
             };
             let from_post = (end - self.top.line).min(remaining);
             self.top.line += from_post;
@@ -474,6 +476,10 @@ impl State {
                 remaining -= 1;
             }
         }
+    }
+
+    pub(super) fn post_rows<'a>(&self, post: &'a Value, width: usize) -> Vec<view::PostRow<'a>> {
+        view::rows(post, width, self.time, self.show_images)
     }
 }
 
