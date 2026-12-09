@@ -10,6 +10,14 @@ function readPosts(origin, path, seenIds, advance) {
   const timeline = document.querySelector('main [data-testid="primaryColumn"]');
   const seen = new Set(seenIds);
   const posts = [];
+  const playableUrl = (source) => {
+    if (!source?.startsWith('https://video.twimg.com/') && !source?.startsWith('https://video-s.twimg.com/')) {
+      return null;
+    }
+    const url = new URL(source);
+    return /\.(mp4|m3u8)$/.test(url.pathname) ? url : null;
+  };
+  let videoResources;
   for (const article of timeline?.querySelectorAll('article[data-testid="tweet"]') ?? []) {
     const time = article.querySelector('time[datetime]');
     const link = time?.closest('a[href]');
@@ -41,12 +49,40 @@ function readPosts(origin, path, seenIds, advance) {
         break;
       }
     }
+    const player = article.querySelector('video');
+    const poster = [...images.values()].find(image => /\/(ext_tw_video_thumb|tweet_video_thumb|amplify_video_thumb)\//.test(image.url))
+      ?? [...images.values()].find(image => image.url === player?.poster);
+    let source = playableUrl(player?.currentSrc) ?? playableUrl(player?.src)
+      ?? playableUrl(player?.querySelector('source')?.src);
+    if (!source && poster) {
+      const match = /^\/(ext_tw_video|amplify_video)_thumb\/(\d+)\//.exec(new URL(poster.url).pathname);
+      if (match) {
+        videoResources ??= performance.getEntriesByType('resource').map(entry => playableUrl(entry.name)).filter(Boolean);
+        const path = `/${match[1]}/${match[2]}/`;
+        // The asset ID ties observed playlists to this video, even when the player uses a blob URL.
+        source = videoResources.find(url => url.pathname.startsWith(path) && url.pathname.endsWith('.m3u8'))
+          ?? videoResources.find(url => url.pathname.startsWith(path) && url.pathname.endsWith('.mp4'));
+      }
+    }
+    let video = null;
+    if (source) {
+      video = {
+        url: source.href,
+        poster: poster?.url ?? null,
+        width: player?.videoWidth || poster?.width || 0,
+        height: player?.videoHeight || poster?.height || 0,
+      };
+      if (poster) {
+        images.delete(new URL(poster.url).pathname);
+      }
+    }
     posts.push({
       id: status[2],
       handle: status[1],
       text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
       timestamp: time.dateTime,
       images: [...images.values()],
+      video,
     });
     if (posts.length === 50) {
       break;
@@ -109,7 +145,7 @@ function sendPage(session, posts) {
 
 async function connectTab(tab) {
   const tabId = tab.id;
-  if (tabId === undefined || connection) {
+  if (tabId === undefined) {
     return;
   }
   let session;
@@ -117,6 +153,13 @@ async function connectTab(tab) {
     const url = tab.url ? new URL(tab.url) : null;
     if (url?.origin !== 'https://x.com' && url?.origin !== 'https://twitter.com') {
       throw new Error('Open your X timeline and try again.');
+    }
+    if (connection) {
+      const previous = connection;
+      disconnect(previous);
+      if (previous.tabId !== tabId) {
+        void badge(previous.tabId, '', actionTitle);
+      }
     }
     const port = extension.runtime.connectNative('com.tweetctl.browser_import');
     session = {tabId, url, port, seenIds: []};

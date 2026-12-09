@@ -17,16 +17,27 @@ use serde_json::Value;
 
 use crate::client::http_client;
 
+use super::video::{Playback, source_url};
+
 const MAX_COLUMNS: u16 = 64;
 const MAX_ROWS: u16 = 18;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PREVIEWS: usize = 96;
 
 pub(super) struct ImageRows {
-    pub url: String,
+    pub poster: Option<String>,
+    pub video: Option<String>,
+    pub post: usize,
     pub row: u16,
     pub area: Rect,
     pub height: u16,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Preview<'a> {
+    pub poster: Option<&'a str>,
+    pub video: Option<&'a str>,
+    pub dimensions: Option<(u32, u32)>,
 }
 
 enum Thumbnail {
@@ -83,14 +94,31 @@ impl Images {
         changed
     }
 
-    pub(super) fn paint(&mut self, buffer: &mut Buffer, visible: &[ImageRows]) {
+    pub(super) fn paint(
+        &mut self,
+        buffer: &mut Buffer,
+        visible: &[ImageRows],
+        playback: Option<&Playback>,
+    ) {
         for preview in visible.iter().filter(|preview| !preview.area.is_empty()) {
-            if !self.cache.contains_key(&preview.url)
-                && let Some(url) = media_url(&preview.url)
+            if let Some(frame) =
+                playback.and_then(|video| video.frame(preview.post, preview.video.as_deref()))
             {
-                match self.requests.try_send((preview.url.clone(), url)) {
+                paint_image(buffer, preview, frame, self.color);
+                continue;
+            }
+            let Some(poster) = preview.poster.as_deref() else {
+                if preview.row == 0 {
+                    placeholder(buffer, preview.area, "Video preview · v Play");
+                }
+                continue;
+            };
+            if !self.cache.contains_key(poster)
+                && let Some(url) = media_url(poster)
+            {
+                match self.requests.try_send((poster.to_owned(), url)) {
                     Ok(()) => {
-                        self.cache.insert(preview.url.clone(), Thumbnail::Loading);
+                        self.cache.insert(poster.to_owned(), Thumbnail::Loading);
                     }
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => {
@@ -101,7 +129,7 @@ impl Images {
                     }
                 }
             }
-            match self.cache.get(&preview.url) {
+            match self.cache.get(poster) {
                 Some(Thumbnail::Ready(image)) => paint_image(buffer, preview, image, self.color),
                 Some(Thumbnail::Unavailable) if preview.row == 0 => {
                     placeholder(buffer, preview.area, "Image unavailable");
@@ -127,18 +155,24 @@ pub(super) fn preview_rows(columns: u16, dimensions: Option<(u32, u32)>) -> u16 
     rows.min(u64::from(MAX_ROWS)) as u16
 }
 
-pub(super) fn previews(post: &Value) -> impl Iterator<Item = (&str, Option<(u32, u32)>)> {
+pub(super) fn previews(post: &Value) -> impl Iterator<Item = Preview<'_>> {
     post["media"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|item| {
-            let url = match item["type"].as_str()? {
-                "photo" => item["url"].as_str()?,
-                "video" | "animated_gif" => item["posterUrl"].as_str()?,
+            let (poster, video) = match item["type"].as_str()? {
+                "photo" => (item["url"].as_str(), None),
+                "video" | "animated_gif" => (
+                    item["posterUrl"].as_str(),
+                    item["url"].as_str().filter(|url| source_url(url).is_some()),
+                ),
                 _ => return None,
             };
-            media_url(url)?;
+            let poster = poster.filter(|url| media_url(url).is_some());
+            if poster.is_none() && video.is_none() {
+                return None;
+            }
             let dimensions = item["width"]
                 .as_u64()
                 .zip(item["height"].as_u64())
@@ -146,7 +180,11 @@ pub(super) fn previews(post: &Value) -> impl Iterator<Item = (&str, Option<(u32,
                     Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
                 })
                 .filter(|&(width, height)| width > 0 && height > 0);
-            Some((url, dimensions))
+            Some(Preview {
+                poster,
+                video,
+                dimensions,
+            })
         })
         .take(4)
 }
@@ -310,7 +348,9 @@ mod tests {
         paint_image(
             &mut buffer,
             &ImageRows {
-                url,
+                poster: Some(url),
+                video: None,
+                post: 0,
                 row: 0,
                 area,
                 height: 1,

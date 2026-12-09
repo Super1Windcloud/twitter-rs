@@ -74,6 +74,8 @@ Drag with the left mouse button to select timeline text. Press `Ctrl+Y` to copy 
 
 Online and browser timelines show thumbnails for post photos and video posters. The terminal draws previews with true-color characters, including in Zed's integrated terminal, or shaded characters with `NO_COLOR`. Previews load when they enter the viewport. The JSON-file timeline stays offline.
 
+A playable video can be previewed in its thumbnail area for up to 30 seconds at 10 fps. Click the video or press `v` to start a muted preview. Press `v` again to stop it. Scrolling the video out of view stops the preview. Video decoding uses `ffmpeg` from `PATH`.
+
 In an online timeline, click a post or use `Tab` / `Shift+Tab` to select it. Click the `[Like]`, `[Bookmark]`, and `[Reply]` buttons under each post, or use `f`, `b`, and `c`. When the current state is known, clicking `[Unlike]` or `[Unbookmark]` reverses it. Use `F` / `B` to remove a like or bookmark explicitly when the state is unknown. OAuth timeline responses may omit your previous like and bookmark state. In the reply editor, click `[Send]` or `[Cancel]`, or press `Enter` or `Esc`. Use `Alt+Enter` for a new line. A failed reply keeps the draft open.
 
 Interactive actions use the same account as the timeline. Web sessions use X web requests. OAuth sessions need `like.write`, `bookmark.write`, and `tweet.write` for the respective actions. [X OAuth scope reference](https://docs.x.com/fundamentals/authentication/guides/v2-authentication-mapping)
@@ -92,7 +94,7 @@ tweetctl feed --from-browser --interactive
 
 Open your signed-in X timeline and click the **Tweetctl** extension once in that tab. When you scroll to the bottom in the terminal, Tweetctl advances the connected X tab in small steps and appends newly loaded posts. `--max` limits how many posts appear per batch. If X has not loaded more posts yet, scroll down again to retry. If the tab closes or navigates away, click the extension in an X timeline tab to reconnect.
 
-The extension reads post IDs, handles, timestamps, text and image links from the connected tab. The terminal fetches thumbnails from X's image CDN. To update an already loaded extension, run `tweetctl browser-setup` and reload the extension on the browser's extension management page.
+The extension reads post IDs, handles, timestamps, text and media links from the connected tab. The terminal fetches thumbnails from X's image CDN and can play MP4 or HLS links available on X's video CDN. If a post only shows a poster, start the video in the X tab and click **Tweetctl** again so it can look for the stream URL. To update an already loaded extension, run `tweetctl browser-setup` and reload the extension on the browser's extension management page.
 
 The CLI reads `./config.yaml`, then `~/.twitter-cli/config.yaml`, then embedded defaults. The configuration includes fetch counts, display time, ranking weights and retry delays. Last-list indices used by `show` are stored in `~/.twitter-cli/last_results.json` with a one-hour TTL. See [config.yaml](config.yaml).
 

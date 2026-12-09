@@ -56,12 +56,22 @@ struct Post {
     timestamp: Option<String>,
     #[serde(default)]
     images: Vec<ImportedImage>,
+    video: Option<ImportedVideo>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportedImage {
     url: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedVideo {
+    url: String,
+    poster: Option<String>,
     width: u32,
     height: u32,
 }
@@ -301,10 +311,19 @@ fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
                 "text": post.text,
                 "createdAt": created_at,
             });
-            if !post.images.is_empty() {
-                let media: Vec<_> = post.images.into_iter().take(4).map(|image| json!({
+            if !post.images.is_empty() || post.video.is_some() {
+                let mut media: Vec<_> = post.images.into_iter().take(4).map(|image| json!({
                     "type": "photo", "url": image.url, "width": image.width, "height": image.height,
                 })).collect();
+                if let Some(video) = post.video {
+                    media.insert(
+                        0,
+                        json!({
+                            "type": "video", "url": video.url, "posterUrl": video.poster,
+                            "width": video.width, "height": video.height,
+                        }),
+                    );
+                }
                 post_data["media"] = json!(media);
             }
             timeline.push(post_data);
@@ -448,7 +467,9 @@ mod tests {
         let posts = json!({"posts": [
             {"id":"42","handle":"demo","text":"浏览器 👋\nnext line","timestamp":"2026-12-08T10:30:00.000Z",
                 "images":[{"url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}]},
-            {"id":"43","handle":"another","text":"second post"},
+            {"id":"43","handle":"another","text":"second post",
+                "video":{"url":"https://video.twimg.com/tweet_video/demo.mp4",
+                    "poster":"https://pbs.twimg.com/tweet_video_thumb/demo.jpg","width":640,"height":360}},
         ]});
         write_frame(&mut snapshot, &serde_json::to_vec(&posts).unwrap()).unwrap();
         let mut browser = connect(&mut snapshot.as_slice(), root.path()).unwrap();
@@ -476,6 +497,13 @@ mod tests {
             panic!("Expected the buffered post without scrolling the X tab");
         };
         assert_eq!(posts[0]["id"], "43");
+        assert_eq!(
+            posts[0]["media"][0],
+            json!({
+                "type":"video", "url":"https://video.twimg.com/tweet_video/demo.mp4",
+                "posterUrl":"https://pbs.twimg.com/tweet_video_thumb/demo.jpg", "width":640, "height":360,
+            })
+        );
 
         for payload in [
             br#"{"posts":[]}"#.as_slice(),

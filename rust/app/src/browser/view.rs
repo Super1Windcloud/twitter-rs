@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    images::{ImageRows, columns, preview_rows, previews},
+    images::{ImageRows, Preview, columns, preview_rows, previews},
     state::{Action, Draft, REPLY_LIMIT, State},
 };
 
@@ -31,6 +31,7 @@ pub(super) enum Click {
         index: usize,
         action: Option<Action>,
     },
+    Video(usize),
     SendReply,
     CancelReply,
 }
@@ -46,21 +47,32 @@ pub(super) struct Rendered {
 impl Rendered {
     pub fn target(&self, column: u16, row: u16) -> Option<Click> {
         let position = Position::new(column, row);
+        if let Some(index) = self
+            .images
+            .iter()
+            .position(|preview| preview.video.is_some() && preview.area.contains(position))
+        {
+            return Some(Click::Video(index));
+        }
         self.hits
             .iter()
             .find_map(|(area, target)| area.contains(position).then_some(*target))
     }
 
-    fn image_row(&mut self, area: Rect, url: &str, row: u16, height: u16) {
+    fn image_row(&mut self, area: Rect, post: usize, preview: Preview<'_>, row: u16, height: u16) {
         if let Some(last) = self.images.last_mut()
-            && last.url == url
+            && last.post == post
+            && last.poster.as_deref() == preview.poster
+            && last.video.as_deref() == preview.video
             && last.area.bottom() == area.y
             && last.row + last.area.height == row
         {
             last.area.height += 1;
         } else {
             self.images.push(ImageRows {
-                url: url.into(),
+                poster: preview.poster.map(str::to_owned),
+                video: preview.video.map(str::to_owned),
+                post,
                 row,
                 area: Rect::new(area.x, area.y, columns(area.width), 1),
                 height,
@@ -105,7 +117,11 @@ impl Rendered {
 
 pub(super) enum PostRow<'a> {
     Text(Line<'static>),
-    Image { url: &'a str, row: u16, height: u16 },
+    Image {
+        preview: Preview<'a>,
+        row: u16,
+        height: u16,
+    },
     Engagement,
     Gap,
 }
@@ -175,8 +191,12 @@ pub(super) fn render(
             let area = Rect::new(area.x, area.y + visible.len() as u16, area.width, 1);
             let line = match row {
                 PostRow::Text(line) => line,
-                PostRow::Image { url, row, height } => {
-                    rendered.image_row(area, url, row, height);
+                PostRow::Image {
+                    preview,
+                    row,
+                    height,
+                } => {
+                    rendered.image_row(area, index, preview, row, height);
                     Line::default()
                 }
                 PostRow::Engagement if online => {
@@ -291,6 +311,15 @@ fn render_footer(
         Span::styled("No posts on this page · ↓ to continue", muted)
     } else if state.posts.is_empty() {
         Span::styled("No posts to display", muted)
+    } else if rendered
+        .images
+        .iter()
+        .any(|preview| preview.video.is_some())
+    {
+        Span::styled(
+            "v Play/stop video   Click video to play   Ctrl+Y Copy",
+            muted,
+        )
     } else if online && state.next.is_none() {
         Span::styled("End of timeline", muted)
     } else {
@@ -424,9 +453,13 @@ pub(super) fn rows(
     }
     if show_images {
         let width = columns(width as u16);
-        for (url, dimensions) in previews(post) {
-            let height = preview_rows(width, dimensions);
-            lines.extend((0..height).map(|row| PostRow::Image { url, row, height }));
+        for preview in previews(post) {
+            let height = preview_rows(width, preview.dimensions);
+            lines.extend((0..height).map(|row| PostRow::Image {
+                preview,
+                row,
+                height,
+            }));
         }
     }
     lines.extend([PostRow::Engagement, PostRow::Gap]);
@@ -465,8 +498,9 @@ mod tests {
         let mut state = State::new(TimeStyle::Relative);
         state.show_images = true;
         state.complete(Load::Initial(None), Ok((vec![json!({
-            "id":"1", "text":"Image post", "media":[{
-                "type":"photo", "url":"https://pbs.twimg.com/media/demo.jpg", "width":800, "height":1200,
+            "id":"1", "text":"Video post", "media":[{
+                "type":"video", "url":"https://video.twimg.com/tweet_video/demo.mp4",
+                "posterUrl":"https://pbs.twimg.com/media/demo.jpg", "width":800, "height":1200,
             }],
         })], None)));
         let mut rendered = Rendered::default();
@@ -479,6 +513,7 @@ mod tests {
         assert_eq!(image.area.y, 4);
         assert_eq!(image.area.bottom(), 7);
         assert_eq!(image.row, 0);
+        assert_eq!(rendered.target(2, 4), Some(Click::Video(0)));
         state.act(Action::Down(4), rendered.viewport, false);
         terminal
             .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
@@ -489,6 +524,7 @@ mod tests {
         assert_eq!(image.area.y, 2);
         assert_eq!(image.area.bottom(), 7);
         assert_eq!(image.row, 2);
+        assert_eq!(rendered.target(2, 2), Some(Click::Video(0)));
     }
 
     #[test]

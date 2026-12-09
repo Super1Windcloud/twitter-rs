@@ -1,6 +1,7 @@
 mod images;
 mod selection;
 mod state;
+mod video;
 mod view;
 mod web_login;
 
@@ -35,8 +36,12 @@ use self::{
     images::Images,
     selection::{TextSelection, copy_to_clipboard},
     state::{Action, Load, State},
+    video::Playback,
     view::{Click, Rendered},
 };
+
+const VIDEO_LOADING: &str = "Loading video preview…";
+const VIDEO_PLAYING: &str = "Muted video preview   v Stop";
 
 pub(crate) fn require_terminal() -> Result<()> {
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -131,11 +136,12 @@ fn run(
     let mut dirty = true;
     let mut mouse_dirty = false;
     let mut browser_paging = BrowserPaging::AwaitingTab;
+    let mut playback: Option<Playback> = None;
     loop {
         if let Some(update) = inbox.as_ref().and_then(Inbox::poll) {
             match update {
                 Ok(Update::Posts(posts)) => {
-                    let added = state.append_posts(posts);
+                    let added = state.append_browser_posts(posts);
                     state.message = (added == 0 && browser_paging == BrowserPaging::Loading)
                         .then(|| "No new browser posts yet. Scroll down to retry.".into());
                     browser_paging = BrowserPaging::Ready;
@@ -219,19 +225,57 @@ fn run(
             selection = TextSelection::default();
         }
         let image_dirty = images.as_mut().is_some_and(Images::poll);
-        if dirty || mouse_dirty || image_dirty {
+        let video_dirty = match playback.as_mut().map(Playback::poll) {
+            Some(video::Update::Frame) => {
+                if state.message.as_deref() == Some(VIDEO_LOADING) {
+                    state.message = Some(VIDEO_PLAYING.into());
+                }
+                true
+            }
+            Some(outcome @ (video::Update::Finished | video::Update::Failed)) => {
+                playback = None;
+                state.message = Some(
+                    if matches!(outcome, video::Update::Failed) {
+                        "Could not play this video source."
+                    } else {
+                        "Video preview ended."
+                    }
+                    .into(),
+                );
+                true
+            }
+            _ => false,
+        };
+        if dirty || mouse_dirty || image_dirty || video_dirty {
+            let mut stopped = false;
             terminal
                 .draw(|frame| {
                     let login_url = login.as_ref().map(|session| session.url.as_str());
                     rendered = view::render(frame, title, &mut state, loader.is_some(), login_url);
+                    if let Some(active) = &playback
+                        && (state.draft.is_some()
+                            || login.is_some()
+                            || !rendered.images.iter().any(|preview| {
+                                active.matches(preview.post, preview.video.as_deref())
+                            }))
+                    {
+                        playback = None;
+                        if matches!(
+                            state.message.as_deref(),
+                            Some(VIDEO_LOADING | VIDEO_PLAYING)
+                        ) {
+                            state.message = None;
+                            stopped = true;
+                        }
+                    }
                     selected_text = selection.paint(frame.buffer_mut(), rendered.text_area);
                     if let Some(images) = &mut images {
-                        images.paint(frame.buffer_mut(), &rendered.images);
+                        images.paint(frame.buffer_mut(), &rendered.images, playback.as_ref());
                     }
                 })
                 .map_err(terminal_error)?;
             dirty = false;
-            mouse_dirty = false;
+            mouse_dirty = stopped;
         }
 
         if !event::poll(Duration::from_millis(80)).map_err(terminal_error)? {
@@ -261,6 +305,48 @@ fn run(
             && state.draft.is_some()
         {
             dirty = edit_reply(&mut state, loader, input, clicked);
+            continue;
+        }
+        let video_key = matches!(input, Event::Key(key)
+            if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('v') && key.modifiers.is_empty());
+        let preview = match clicked {
+            Some(Click::Video(index)) => rendered.images.get(index),
+            _ if video_key => rendered
+                .images
+                .iter()
+                .find(|preview| preview.video.is_some()),
+            _ => None,
+        };
+        if login.is_none() && (video_key || preview.is_some()) {
+            let stop = playback.as_ref().is_some_and(|active| {
+                video_key
+                    || preview.is_some_and(|preview| {
+                        active.matches(preview.post, preview.video.as_deref())
+                    })
+            });
+            if stop {
+                playback = None;
+                if matches!(
+                    state.message.as_deref(),
+                    Some(VIDEO_LOADING | VIDEO_PLAYING)
+                ) {
+                    state.message = None;
+                }
+            } else if let Some(preview) = preview
+                && let Some(source) = preview.video.as_deref()
+            {
+                playback = None;
+                match Playback::start(preview.post, source) {
+                    Ok(player) => {
+                        playback = Some(player);
+                        state.message = Some(VIDEO_LOADING.into());
+                    }
+                    Err(error) => state.message = Some(error.message),
+                }
+            } else if state.show_images {
+                state.message = Some("No playable video in view.".into());
+            }
+            mouse_dirty = true;
             continue;
         }
         let viewport = rendered.viewport;

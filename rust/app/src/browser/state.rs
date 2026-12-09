@@ -194,6 +194,23 @@ impl State {
         count
     }
 
+    pub(super) fn append_browser_posts(&mut self, mut posts: Vec<Value>) -> usize {
+        // A shared tab can discover a video source after the post was first imported.
+        for update in &mut posts {
+            let Some(id) = post_id(update).filter(|id| self.ids.contains(*id)) else {
+                continue;
+            };
+            if update["media"]
+                .as_array()
+                .is_some_and(|media| media.iter().any(|item| item["type"] == "video"))
+                && let Some(post) = self.posts.iter_mut().find(|post| post_id(post) == Some(id))
+            {
+                post["media"] = update["media"].take();
+            }
+        }
+        self.append_posts(posts)
+    }
+
     pub(super) fn at_bottom(&self, viewport: Viewport) -> bool {
         self.top == self.bottom(viewport)
     }
@@ -515,6 +532,18 @@ mod tests {
 
     fn ids(state: &State) -> Vec<&str> {
         state.posts.iter().filter_map(post_id).collect()
+    }
+
+    #[test]
+    fn sharing_a_browser_post_again_fills_in_its_video_without_duplication() {
+        let mut state = State::new(TimeStyle::Relative);
+        state.append_browser_posts(vec![post("5"), post("4")]);
+        let mut updated = post("5");
+        let media = json!([{"type":"video", "url":"https://video.twimg.com/example.mp4"}]);
+        updated["media"] = media.clone();
+        assert_eq!(state.append_browser_posts(vec![updated]), 0);
+        assert_eq!(ids(&state), ["5", "4"]);
+        assert_eq!(state.posts[0]["media"], media);
     }
 
     #[test]
