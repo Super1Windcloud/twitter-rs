@@ -30,15 +30,23 @@ const REQUEST_FILE: &str = "waiting.json";
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_POSTS: usize = 50;
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(25);
 const NEXT_PAGE: u8 = 1;
 const WAITING: &str = "Start `tweetctl feed --from-browser --interactive` before sending posts.";
+const INVALID_SNAPSHOT: &str = "The browser sent an invalid or oversized snapshot.";
 
 #[derive(Serialize, Deserialize)]
 struct Request {
     port: u16,
     inbox_key: [u8; 32],
     host_key: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenConnection {
+    connect: bool,
 }
 
 #[derive(Deserialize)]
@@ -221,6 +229,7 @@ fn attach(stream: &mut TcpStream, request: &Request) -> io::Result<Option<Vec<Va
     if key != request.host_key {
         return Ok(None);
     }
+    stream.set_read_timeout(Some(SNAPSHOT_TIMEOUT))?;
     let posts = read_frame(stream)
         .ok()
         .and_then(|body| parse_posts(&body))
@@ -349,7 +358,7 @@ pub(crate) fn native_host() -> Option<ExitCode> {
     let mut output = io::stdout().lock();
     let connection = import_directory()
         .map_err(|_| WAITING)
-        .and_then(|directory| connect(&mut input, &directory));
+        .and_then(|directory| connect(&mut input, &mut output, &directory));
     let result = match connection {
         Ok(mut stream) => write_frame(&mut output, br#"{"ok":true}"#)
             .and_then(|()| relay(&mut stream, &mut input, &mut output)),
@@ -369,10 +378,10 @@ pub(crate) fn native_host() -> Option<ExitCode> {
 
 fn connect(
     input: &mut impl Read,
+    output: &mut impl Write,
     directory: &Path,
 ) -> std::result::Result<TcpStream, &'static str> {
-    let body =
-        read_frame(input).map_err(|_| "The browser sent an invalid or oversized snapshot.")?;
+    let first = read_frame(input).map_err(|_| INVALID_SNAPSHOT)?;
     let file = File::open(directory.join(REQUEST_FILE)).map_err(|_| WAITING)?;
     let request: Request = serde_json::from_reader(file.take(4096)).map_err(|_| WAITING)?;
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, request.port));
@@ -391,6 +400,12 @@ fn connect(
 
     let lost = "The terminal stopped receiving posts. Run the command again to retry.";
     stream.write_all(&request.host_key).map_err(|_| lost)?;
+    let body = if serde_json::from_slice::<OpenConnection>(&first).is_ok_and(|open| open.connect) {
+        write_frame(output, br#"{"snapshot":true}"#).map_err(|_| lost)?;
+        read_frame(input).map_err(|_| INVALID_SNAPSHOT)?
+    } else {
+        first
+    };
     write_frame(&mut stream, &body).map_err(|_| lost)?;
     let mut accepted = [0];
     stream.read_exact(&mut accepted).map_err(|_| lost)?;
@@ -445,9 +460,14 @@ fn local_error(error: io::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Read as _, time::Duration};
+    use std::{
+        io::{self, Read as _},
+        time::Duration,
+    };
 
-    use super::{Inbox, NEXT_PAGE, REQUEST_FILE, Update, WAITING, connect, json, write_frame};
+    use super::{
+        Inbox, NEXT_PAGE, REQUEST_FILE, Update, WAITING, connect, json, read_frame, write_frame,
+    };
 
     #[test]
     fn loads_multiple_batches_on_one_browser_connection() {
@@ -461,7 +481,7 @@ mod tests {
             br#"{"posts":[{"id":"bad","handle":"demo","text":"invalid"}]}"#,
         )
         .unwrap();
-        assert!(connect(&mut invalid.as_slice(), root.path()).is_err());
+        assert!(connect(&mut invalid.as_slice(), &mut io::sink(), root.path()).is_err());
 
         let mut snapshot = Vec::new();
         let posts = json!({"posts": [
@@ -472,7 +492,7 @@ mod tests {
                     "poster":"https://pbs.twimg.com/tweet_video_thumb/demo.jpg","width":640,"height":360}},
         ]});
         write_frame(&mut snapshot, &serde_json::to_vec(&posts).unwrap()).unwrap();
-        let mut browser = connect(&mut snapshot.as_slice(), root.path()).unwrap();
+        let mut browser = connect(&mut snapshot.as_slice(), &mut io::sink(), root.path()).unwrap();
         let update = || {
             inbox
                 .result
@@ -525,15 +545,50 @@ mod tests {
         }
         drop(browser);
         assert!(matches!(update(), Update::Disconnected));
-        let reconnected = connect(&mut snapshot.as_slice(), root.path()).unwrap();
+        let reconnected = connect(&mut snapshot.as_slice(), &mut io::sink(), root.path()).unwrap();
         assert!(matches!(update(), Update::Posts(_)));
         drop(reconnected);
         drop(inbox);
         assert!(!root.path().join(REQUEST_FILE).exists());
         assert_eq!(
-            connect(&mut snapshot.as_slice(), root.path()).unwrap_err(),
+            connect(&mut snapshot.as_slice(), &mut io::sink(), root.path()).unwrap_err(),
             WAITING
         );
         assert!(Inbox::start_at(root.path(), None).is_ok());
+    }
+
+    #[test]
+    fn automatic_connection_requests_posts_only_when_the_inbox_is_listening() {
+        let root = tempfile::tempdir().unwrap();
+        let mut input = Vec::new();
+        write_frame(&mut input, br#"{"connect":true}"#).unwrap();
+        let mut control = input.as_slice();
+        let mut output = Vec::new();
+        assert_eq!(
+            connect(&mut control, &mut output, root.path()).unwrap_err(),
+            WAITING
+        );
+        assert!(output.is_empty());
+
+        let inbox = Inbox::start_at(root.path(), None).unwrap();
+        write_frame(
+            &mut input,
+            br#"{"posts":[{"id":"42","handle":"demo","text":"hello"}]}"#,
+        )
+        .unwrap();
+        let _browser = connect(&mut input.as_slice(), &mut output, root.path()).unwrap();
+        assert_eq!(
+            read_frame(&mut output.as_slice()).unwrap(),
+            br#"{"snapshot":true}"#
+        );
+        let Update::Posts(posts) = inbox
+            .result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("Expected posts after opening the browser connection");
+        };
+        assert_eq!(posts[0]["id"], "42");
     }
 }

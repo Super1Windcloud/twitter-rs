@@ -1,5 +1,8 @@
 const extension = globalThis.browser ?? globalThis.chrome;
 const actionTitle = 'Connect this X tab to Tweetctl';
+const xOrigins = ['https://x.com', 'https://twitter.com'];
+const xPages = xOrigins.map(origin => `${origin}/*`);
+const retryAlarm = 'tweetctl-connect';
 let connection = null;
 
 // This function runs in the authorized tab and cannot access the extension's scope.
@@ -101,9 +104,20 @@ async function readPage(session, advance = false) {
     args: [session.url.origin, session.url.pathname + session.url.search, session.seenIds, advance],
   });
   if (!Array.isArray(page?.result)) {
-    throw new Error('The X tab changed. Click Tweetctl to connect it again.');
+    throw new Error('The X tab changed. Return to the timeline to reconnect.');
   }
   return page.result;
+}
+
+async function readInitialPage(session) {
+  for (let attempt = 0; attempt < 5 && connection === session; attempt++) {
+    const posts = await readPage(session);
+    if (posts.length || attempt === 4) {
+      return posts;
+    }
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
+  return [];
 }
 
 async function loadNextPage(session) {
@@ -143,15 +157,15 @@ function sendPage(session, posts) {
   }
 }
 
-async function connectTab(tab) {
+async function connectTab(tab, manual = false) {
   const tabId = tab.id;
-  if (tabId === undefined) {
+  if (tabId === undefined || (!manual && connection)) {
     return;
   }
   let session;
   try {
     const url = tab.url ? new URL(tab.url) : null;
-    if (url?.origin !== 'https://x.com' && url?.origin !== 'https://twitter.com') {
+    if (!xOrigins.includes(url?.origin)) {
       throw new Error('Open your X timeline and try again.');
     }
     if (connection) {
@@ -165,20 +179,31 @@ async function connectTab(tab) {
     session = {tabId, url, port, seenIds: []};
     connection = session;
     let attached = false;
+    let requestedSnapshot = false;
     port.onDisconnect.addListener(() => {
       const reason = extension.runtime.lastError?.message || port.error?.message;
       if (connection === session) {
         connection = null;
-        if (attached) {
-          void badge(tabId, '', actionTitle);
-        } else {
+        if (manual && !attached) {
           void badge(tabId, '!', reason ?? 'Could not connect to Tweetctl. Check browser-setup and start the terminal timeline.');
+        } else {
+          void badge(tabId, '', actionTitle);
         }
       }
     });
     port.onMessage.addListener(async (message) => {
+      if (connection !== session) {
+        return;
+      }
       try {
-        if (message.ok) {
+        if (message.snapshot && !requestedSnapshot) {
+          requestedSnapshot = true;
+          const posts = await readInitialPage(session);
+          if (!posts.length) {
+            throw new Error('No posts found. Wait for your X timeline to load and try again.');
+          }
+          sendPage(session, posts);
+        } else if (message.ok && requestedSnapshot) {
           attached = true;
           await badge(tabId, 'OK', 'Connected. Scroll in Tweetctl to load more posts.');
         } else if (message.next && attached) {
@@ -187,32 +212,80 @@ async function connectTab(tab) {
           throw new Error(message.error ?? 'Tweetctl rejected the browser connection.');
         }
       } catch (error) {
-        disconnect(session);
-        await badge(tabId, '!', error.message);
+        if (connection === session) {
+          disconnect(session);
+          if (manual || attached) {
+            await badge(tabId, '!', error.message);
+          }
+        }
       }
     });
-    const posts = await readPage(session);
-    if (!posts.length) {
-      throw new Error('No posts found. Wait for your X timeline to load and try again.');
-    }
-    sendPage(session, posts);
+    port.postMessage({connect: true});
   } catch (error) {
     if (session) {
       disconnect(session);
     }
-    await badge(tabId, '!', error.message);
+    if (manual) {
+      await badge(tabId, '!', error.message);
+    }
   }
 }
 
-extension.action.onClicked.addListener(connectTab);
+async function connectAvailableTab() {
+  if (connection) {
+    return;
+  }
+  try {
+    const tabs = await extension.tabs.query({url: xPages, status: 'complete'});
+    const available = tabs.filter(tab => !tab.discarded && tab.url);
+    const isHome = tab => /^\/(?:home\/?)?$/.test(new URL(tab.url).pathname);
+    available.sort((a, b) => Number(isHome(b)) - Number(isHome(a))
+      || Number(b.active) - Number(a.active) || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+    if (available[0]) {
+      await connectTab(available[0]);
+    }
+  } catch (error) {
+    console.warn('Could not find an X tab for Tweetctl:', error);
+  }
+}
+
+async function ensureRetryAlarm() {
+  try {
+    if (!await extension.alarms.get(retryAlarm)) {
+      await extension.alarms.create(retryAlarm, {periodInMinutes: 0.5});
+    }
+  } catch (error) {
+    console.warn('Could not schedule Tweetctl reconnection:', error);
+  }
+}
+
+function startAutoConnect() {
+  void ensureRetryAlarm();
+  void connectAvailableTab();
+}
+
+extension.action.onClicked.addListener(tab => connectTab(tab, true));
+extension.runtime.onInstalled.addListener(startAutoConnect);
+extension.runtime.onStartup.addListener(startAutoConnect);
+extension.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === retryAlarm) {
+    void connectAvailableTab();
+  }
+});
+extension.tabs.onActivated.addListener(() => void connectAvailableTab());
 extension.tabs.onRemoved.addListener((tabId) => {
   if (connection?.tabId === tabId) {
     disconnect(connection);
+    void connectAvailableTab();
   }
 });
-extension.tabs.onUpdated.addListener((tabId, change) => {
-  if (connection?.tabId === tabId && change.status === 'loading') {
+extension.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (connection?.tabId === tabId && (change.status === 'loading' || change.url)) {
     disconnect(connection);
     void badge(tabId, '', actionTitle);
+  }
+  if ((change.status === 'complete' || change.url) && tab.status === 'complete'
+      && xOrigins.some(origin => tab.url?.startsWith(`${origin}/`))) {
+    void connectTab(tab);
   }
 });

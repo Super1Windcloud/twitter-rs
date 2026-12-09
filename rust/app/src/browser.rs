@@ -62,7 +62,7 @@ pub(crate) fn offline(posts: Vec<Value>, time: TimeStyle) -> Result<()> {
 pub(crate) fn from_browser(time: TimeStyle, limit: Option<usize>) -> Result<()> {
     let inbox = Inbox::start(limit)?;
     let mut state = State::new(time);
-    state.message = Some("Click the Tweetctl extension in your X tab to import posts.".into());
+    state.message = Some("Waiting for Tweetctl to connect from an X tab…".into());
     run("Browser timeline", state, None, None, Some(inbox))
 }
 
@@ -147,9 +147,7 @@ fn run(
                     browser_paging = BrowserPaging::Ready;
                 }
                 Ok(Update::Disconnected) => {
-                    state.message = Some(
-                        "Browser disconnected. Click Tweetctl in your X tab to reconnect.".into(),
-                    );
+                    state.message = Some("Browser disconnected. Waiting for an X tab…".into());
                     browser_paging = BrowserPaging::AwaitingTab;
                 }
                 Err(error) => {

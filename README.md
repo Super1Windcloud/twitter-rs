@@ -94,7 +94,7 @@ On macOS or Linux, run `tweetctl browser-setup` to prepare the extensions and re
 tweetctl feed --from-browser --interactive
 ```
 
-Open your signed-in X timeline and click the **Tweetctl** extension once in that tab. When you scroll to the bottom in the terminal, Tweetctl advances the connected X tab in small steps and appends newly loaded posts. `--max` limits how many posts appear per batch. If X has not loaded more posts yet, scroll down again to retry. If the tab closes or navigates away, click the extension in an X timeline tab to reconnect.
+Open your signed-in X timeline and allow the extension to access `x.com` or `twitter.com`. The extension connects automatically when the terminal is waiting. If X is already open, the extension retries about every 30 seconds. Click **Tweetctl** in an X tab to choose that tab manually. When you scroll to the bottom in the terminal, Tweetctl advances the connected X tab in small steps and appends newly loaded posts. `--max` limits how many posts appear per batch. If X has not loaded more posts yet, scroll down again to retry.
 
 The extension reads post IDs, handles, timestamps, text and media links from the connected tab. The terminal fetches thumbnails from X's image CDN and can play MP4 or HLS links available on X's video CDN. If a post only shows a poster, start the video in the X tab and click **Tweetctl** again so it can look for the stream URL. To update an already loaded extension, run `tweetctl browser-setup` and reload the extension on the browser's extension management page.
 
