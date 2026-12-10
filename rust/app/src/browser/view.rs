@@ -597,15 +597,25 @@ pub(super) fn rows(
 
 fn metrics(post: &Value) -> Span<'static> {
     let metrics = &post["metrics"];
-    if metrics.is_null() {
-        return Span::raw("");
-    }
-    let summary = format!(
-        "♥ {}   ↻ {}   ↩ {}",
-        metrics["likes"].as_i64().unwrap_or_default(),
-        metrics["retweets"].as_i64().unwrap_or_default(),
-        metrics["replies"].as_i64().unwrap_or_default(),
-    );
+    let likes = metrics["likes"]
+        .as_u64()
+        .map(|count| count.to_string())
+        .or_else(|| metrics["likesDisplay"].as_str().map(one_line));
+    let summary = [
+        ("♥", likes),
+        (
+            "↻",
+            metrics["retweets"].as_u64().map(|count| count.to_string()),
+        ),
+        (
+            "↩",
+            metrics["replies"].as_u64().map(|count| count.to_string()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(symbol, count)| count.map(|count| format!("{symbol} {count}")))
+    .collect::<Vec<_>>()
+    .join("   ");
     Span::styled(summary, Style::default().fg(Color::Gray))
 }
 
@@ -620,6 +630,32 @@ mod tests {
 
     use super::{Click, ImageKind, Rect, Rendered, State, TimeStyle, render};
     use crate::browser::state::{Action, Load};
+
+    #[test]
+    fn browser_timeline_renders_avatars_and_only_known_like_counts() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.media = Some(Default::default());
+        let avatar = "https://pbs.twimg.com/profile_images/123/demo_normal.jpg";
+        state.append_browser_posts(vec![
+            json!({"id":"1", "author":{"screenName":"demo", "profileImageUrl":avatar}, "metrics":{"likes":1234}}),
+            json!({"id":"2", "metrics":{"likesDisplay":"1.2万"}}),
+            json!({"id":"3", "metrics":{"likes":0}}),
+            json!({"id":"4"}),
+        ]);
+        let mut rendered = Rendered::default();
+        terminal
+            .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
+            .unwrap();
+        let content = terminal.backend().to_string();
+        assert_eq!(rendered.images[0].poster.as_deref(), Some(avatar));
+        assert!(content.contains("@demo"));
+        assert!(content.contains("♥ 1234"));
+        assert!(content.contains("♥ 1.2万"));
+        assert_eq!(content.matches("♥ 0").count(), 1);
+        assert!(!content.contains("↻ 0"));
+        assert!(!content.contains("↩ 0"));
+    }
 
     #[test]
     fn prefetches_only_the_next_screen_without_creating_visible_hit_targets() {

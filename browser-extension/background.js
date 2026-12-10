@@ -13,6 +13,67 @@ function readPosts(origin, path, seenIds, advance) {
   const timeline = document.querySelector('main [data-testid="primaryColumn"]');
   const seen = new Set(seenIds);
   const posts = [];
+  const tweet = 'article[data-testid="tweet"]';
+  const quote = '[data-testid="quoteTweet"]';
+  const inPost = (element, article) => element.closest(tweet) === article && !element.closest(quote);
+  const avatarContainer = '[data-testid^="UserAvatar-Container-"]';
+  const avatarScope = `:is([data-testid="Tweet-User-Avatar"], ${avatarContainer})`;
+  const avatarElements = `${avatarScope}[style*="background-image"], ${avatarScope} :is(img, [style*="background-image"])`;
+  const avatarSource = /^https:\/\/(?:pbs\.twimg\.com\/profile_images|(?:pbs|abs)\.twimg\.com\/sticky\/default_profile_images)\//;
+  const readAvatar = (article, handle) => {
+    const ownerId = `useravatar-container-${handle.toLowerCase()}`;
+    const authorPath = new RegExp(`^/${handle}(?:/photo)?/?$`, 'i');
+    for (const element of article.querySelectorAll(avatarElements)) {
+      if (!inPost(element, article)) {
+        continue;
+      }
+      const profile = element.closest('a[href]');
+      const containerId = element.closest(avatarContainer)?.getAttribute('data-testid')?.toLowerCase();
+      const matchesAuthor = profile
+        ? profile.origin === origin && authorPath.test(profile.pathname)
+        : containerId === ownerId;
+      if (matchesAuthor) {
+        const background = /^url\(["']?([^"')]+)["']?\)$/.exec(element.style?.backgroundImage ?? '')?.[1];
+        const url = [element.currentSrc, element.src, background].find(source => source && avatarSource.test(source));
+        if (url) {
+          return url;
+        }
+      }
+    }
+    return null;
+  };
+  const exactCount = (value) => {
+    if (!/^(?:\d+|\d{1,3}(?:[,. '’]\d{3})+)$/.test(value)) {
+      return null;
+    }
+    const count = Number(value.replace(/\D/g, ''));
+    return Number.isSafeInteger(count) ? count : null;
+  };
+  const readLikes = (article) => {
+    const button = [...article.querySelectorAll('[data-testid="like"], [data-testid="unlike"]')]
+      .find(element => inPost(element, article));
+    if (!button) {
+      return null;
+    }
+    const label = (button.getAttribute('aria-label') ?? '').normalize('NFKC');
+    const numbers = [...label.matchAll(/\d+(?:[,. '’]\d+)*/g)];
+    if (numbers.length === 1) {
+      const [digits] = numbers[0];
+      const suffix = label.slice(numbers[0].index + digits.length).trimStart();
+      // The accessibility label can provide the full count even when the button shows a rounded value.
+      const count = exactCount(digits);
+      if (count !== null && !/^(?:[KMBT]\b|mil\b|[千萬万億亿兆+])/i.test(suffix)) {
+        return {count};
+      }
+    }
+    const counter = button.querySelector('[data-testid="app-text-transition-container"]');
+    const display = (counter?.innerText ?? button.innerText ?? '').trim().normalize('NFKC');
+    const count = exactCount(display);
+    if (count !== null) {
+      return {count};
+    }
+    return /^\p{Nd}[\p{Nd}.,٫٬'’ ]{0,15}(?:[\p{L}\p{M}.]{1,8})?\+?$/u.test(display) ? {display} : null;
+  };
   const playableUrl = (source) => {
     if (!source?.startsWith('https://video.twimg.com/') && !source?.startsWith('https://video-s.twimg.com/')) {
       return null;
@@ -21,8 +82,11 @@ function readPosts(origin, path, seenIds, advance) {
     return /\.(mp4|m3u8)$/.test(url.pathname) ? url : null;
   };
   let videoResources;
-  for (const article of timeline?.querySelectorAll('article[data-testid="tweet"]') ?? []) {
-    const time = article.querySelector('time[datetime]');
+  for (const article of timeline?.querySelectorAll(tweet) ?? []) {
+    if (article.parentElement?.closest(tweet)) {
+      continue;
+    }
+    const time = [...article.querySelectorAll('time[datetime]')].find(element => inPost(element, article));
     const link = time?.closest('a[href]');
     if (!link) {
       continue;
@@ -33,18 +97,6 @@ function readPosts(origin, path, seenIds, advance) {
       continue;
     }
     seen.add(status[2]);
-    let avatarUrl;
-    const authorPath = `/${status[1].toLowerCase()}`;
-    const avatarSource = /^https:\/\/(?:pbs\.twimg\.com\/profile_images|(?:pbs|abs)\.twimg\.com\/sticky\/default_profile_images)\//;
-    for (const image of article.querySelectorAll('[data-testid="Tweet-User-Avatar"] img')) {
-      const profile = image.closest('a[href]');
-      const path = profile?.pathname.replace(/\/$/, '').toLowerCase();
-      const source = image.currentSrc || image.src;
-      if (profile?.origin === origin && path === authorPath && avatarSource.test(source)) {
-        avatarUrl = source;
-        break;
-      }
-    }
     const images = new Map();
     for (const element of article.querySelectorAll('img[src*="pbs.twimg.com/media/"], [data-testid="tweetPhoto"] img, [data-testid="videoPlayer"] img, video[poster]')) {
       const source = element.poster || element.currentSrc || element.src;
@@ -96,7 +148,8 @@ function readPosts(origin, path, seenIds, advance) {
       handle: status[1],
       text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
       timestamp: time.dateTime,
-      avatarUrl: avatarUrl ?? null,
+      avatarUrl: readAvatar(article, status[1]),
+      likes: readLikes(article),
       images: [...images.values()],
       video,
     });
@@ -165,7 +218,8 @@ function disconnect(session) {
 
 function sendPage(session, posts) {
   if (connection === session) {
-    session.port.postMessage({posts});
+    const payload = session.includeLikes ? posts : posts.map(({likes, ...post}) => post);
+    session.port.postMessage({posts: payload});
     session.seenIds = session.seenIds.concat(posts.map(post => post.id)).slice(-500);
   }
 }
@@ -211,6 +265,7 @@ async function connectTab(tab, manual = false) {
       try {
         if (message.snapshot && !requestedSnapshot) {
           requestedSnapshot = true;
+          session.includeLikes = message.includeLikes === true;
           const posts = await readInitialPage(session);
           if (!posts.length) {
             throw new Error('No posts found. Wait for your X timeline to load and try again.');

@@ -8,11 +8,15 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    sync::{
+        LazyLock,
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+    },
     thread,
     time::Duration,
 };
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,6 +45,8 @@ struct Request {
     port: u16,
     inbox_key: [u8; 32],
     host_key: [u8; 32],
+    #[serde(default)]
+    include_likes: bool,
 }
 
 #[derive(Deserialize)]
@@ -56,17 +62,39 @@ struct Snapshot {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Post {
     id: String,
     handle: String,
     text: String,
     timestamp: Option<String>,
-    #[serde(rename = "avatarUrl")]
     avatar_url: Option<String>,
+    likes: Option<ImportedLikes>,
     #[serde(default)]
     images: Vec<ImportedImage>,
     video: Option<ImportedVideo>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedLikes {
+    count: Option<u64>,
+    display: Option<String>,
+}
+
+impl ImportedLikes {
+    fn metrics(self) -> Option<Value> {
+        static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\A\p{Nd}[\p{Nd}.,٫٬'’ ]{0,15}(?:[\p{L}\p{M}.]{1,8})?\+?\z")
+                .expect("like count display regex")
+        });
+        if let Some(count) = self.count {
+            return Some(json!({"likes": count}));
+        }
+        self.display
+            .filter(|text| DISPLAY.is_match(text))
+            .map(|text| json!({"likesDisplay": text}))
+    }
 }
 
 #[derive(Deserialize)]
@@ -135,6 +163,7 @@ impl Inbox {
             port: listener.local_addr().map_err(local_error)?.port(),
             inbox_key: [0; 32],
             host_key: [0; 32],
+            include_likes: true,
         };
         getrandom::fill(&mut request.inbox_key)
             .and_then(|()| getrandom::fill(&mut request.host_key))
@@ -325,6 +354,9 @@ fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
             if let Some(avatar) = post.avatar_url {
                 post_data["author"]["profileImageUrl"] = json!(avatar);
             }
+            if let Some(metrics) = post.likes.and_then(ImportedLikes::metrics) {
+                post_data["metrics"] = metrics;
+            }
             if !post.images.is_empty() || post.video.is_some() {
                 let mut media: Vec<_> = post.images.into_iter().take(4).map(|image| json!({
                     "type": "photo", "url": image.url, "width": image.width, "height": image.height,
@@ -406,7 +438,12 @@ fn connect(
     let lost = "The terminal stopped receiving posts. Run the command again to retry.";
     stream.write_all(&request.host_key).map_err(|_| lost)?;
     let body = if serde_json::from_slice::<OpenConnection>(&first).is_ok_and(|open| open.connect) {
-        write_frame(output, br#"{"snapshot":true}"#).map_err(|_| lost)?;
+        let snapshot: &[u8] = if request.include_likes {
+            br#"{"snapshot":true,"includeLikes":true}"#
+        } else {
+            br#"{"snapshot":true}"#
+        };
+        write_frame(output, snapshot).map_err(|_| lost)?;
         read_frame(input).map_err(|_| INVALID_SNAPSHOT)?
     } else {
         first
@@ -466,6 +503,7 @@ fn local_error(error: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         io::{self, Read as _},
         time::Duration,
     };
@@ -492,6 +530,7 @@ mod tests {
         let posts = json!({"posts": [
             {"id":"42","handle":"demo","text":"浏览器 👋\nnext line","timestamp":"2026-12-08T10:30:00.000Z",
                 "avatarUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg",
+                "likes":{"count":1234},
                 "images":[{"url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}]},
             {"id":"43","handle":"another","text":"second post",
                 "video":{"url":"https://video.twimg.com/tweet_video/demo.mp4",
@@ -515,6 +554,7 @@ mod tests {
                 "id":"42", "text":"浏览器 👋\nnext line",
                 "author":{"screenName":"demo", "profileImageUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg"},
                 "createdAt":"Tue Dec 08 10:30:00 +0000 2026",
+                "metrics":{"likes":1234},
                 "media":[{"type":"photo","url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}],
             })]
         );
@@ -525,6 +565,7 @@ mod tests {
         };
         assert_eq!(posts[0]["id"], "43");
         assert_eq!(posts[0]["author"], json!({"screenName":"another"}));
+        assert!(posts[0]["metrics"].is_null());
         assert_eq!(
             posts[0]["media"][0],
             json!({
@@ -535,7 +576,7 @@ mod tests {
 
         for payload in [
             br#"{"posts":[]}"#.as_slice(),
-            br#"{"posts":[{"id":"44","handle":"demo","text":"third post"}]}"#.as_slice(),
+            r#"{"posts":[{"id":"44","handle":"demo","text":"third post","likes":{"display":"1.2万"}}]}"#.as_bytes(),
         ] {
             inbox.request_next().unwrap();
             let mut command = [0];
@@ -547,6 +588,7 @@ mod tests {
             };
             if let Some(post) = posts.first() {
                 assert_eq!(post["id"], "44");
+                assert_eq!(post["metrics"], json!({"likesDisplay":"1.2万"}));
             } else {
                 assert_eq!(payload, br#"{"posts":[]}"#);
             }
@@ -578,25 +620,38 @@ mod tests {
         );
         assert!(output.is_empty());
 
-        let inbox = Inbox::start_at(root.path(), None).unwrap();
         write_frame(
             &mut input,
             br#"{"posts":[{"id":"42","handle":"demo","text":"hello"}]}"#,
         )
         .unwrap();
-        let _browser = connect(&mut input.as_slice(), &mut output, root.path()).unwrap();
-        assert_eq!(
-            read_frame(&mut output.as_slice()).unwrap(),
-            br#"{"snapshot":true}"#
-        );
-        let Update::Posts(posts) = inbox
-            .result
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap()
-        else {
-            panic!("Expected posts after opening the browser connection");
-        };
-        assert_eq!(posts[0]["id"], "42");
+        for include_likes in [true, false] {
+            let inbox = Inbox::start_at(root.path(), None).unwrap();
+            if !include_likes {
+                let path = root.path().join(REQUEST_FILE);
+                let mut descriptor: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                descriptor.as_object_mut().unwrap().remove("include_likes");
+                fs::write(path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+            }
+            output.clear();
+            let _browser = connect(&mut input.as_slice(), &mut output, root.path()).unwrap();
+            let snapshot: serde_json::Value =
+                serde_json::from_slice(&read_frame(&mut output.as_slice()).unwrap()).unwrap();
+            assert_eq!(snapshot["snapshot"], true);
+            assert_eq!(
+                snapshot["includeLikes"].as_bool(),
+                include_likes.then_some(true)
+            );
+            let Update::Posts(posts) = inbox
+                .result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("Expected posts after opening the browser connection");
+            };
+            assert_eq!(posts[0]["id"], "42");
+        }
     }
 }

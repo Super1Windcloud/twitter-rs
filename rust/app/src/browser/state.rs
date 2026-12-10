@@ -203,7 +203,7 @@ impl State {
     }
 
     pub(super) fn append_browser_posts(&mut self, mut posts: Vec<Value>) -> usize {
-        // A shared tab can discover more assets after the post was first imported.
+        // A shared tab can discover more assets and counts after the first import.
         for update in &mut posts {
             let Some(id) = post_id(update).filter(|id| self.ids.contains(*id)) else {
                 continue;
@@ -215,6 +215,9 @@ impl State {
                 && update["author"]["profileImageUrl"].is_string()
             {
                 post["author"]["profileImageUrl"] = update["author"]["profileImageUrl"].take();
+            }
+            if update["metrics"].is_object() {
+                post["metrics"] = update["metrics"].take();
             }
             if update["media"]
                 .as_array()
@@ -602,10 +605,12 @@ mod tests {
         let avatar = "https://pbs.twimg.com/profile_images/123/avatar.jpg";
         updated["media"] = media.clone();
         updated["author"]["profileImageUrl"] = avatar.into();
+        updated["metrics"] = json!({"likes":1234});
         assert_eq!(state.append_browser_posts(vec![updated]), 0);
         assert_eq!(ids(&state), ["5", "4"]);
         assert_eq!(state.posts[0]["media"], media);
         assert_eq!(state.posts[0]["author"]["profileImageUrl"], avatar);
+        assert_eq!(state.posts[0]["metrics"]["likes"], 1234);
     }
 
     #[test]
