@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::{Cursor, Read as _},
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
     time::Duration,
 };
@@ -28,6 +31,9 @@ use super::video::{Playback, source_url};
 const MAX_COLUMNS: u16 = 96;
 const MAX_ROWS: u16 = 26;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const DOWNLOAD_WORKERS: usize = 4;
+const PREFETCH_WORKERS: usize = 2;
+pub(super) const MAX_PREFETCH_IMAGES: usize = 8;
 const MAX_PREVIEWS: usize = 96;
 const MAX_NATIVE_PREVIEWS: usize = 24;
 const CHARACTER_IMAGE_SIZE: (u32, u32) = (MAX_COLUMNS as u32 * 2, MAX_ROWS as u32 * 4);
@@ -59,6 +65,12 @@ pub(super) struct ImageRows {
     pub height: u16,
 }
 
+impl ImageRows {
+    fn url(&self) -> Option<Url> {
+        self.poster.as_deref().and_then(|raw| self.kind.url(raw))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ImageKind {
     Media,
@@ -66,7 +78,7 @@ pub(super) enum ImageKind {
 }
 
 impl ImageKind {
-    fn url(self, raw: &str) -> Option<Url> {
+    pub(super) fn url(self, raw: &str) -> Option<Url> {
         match self {
             Self::Media => media_url(raw),
             Self::Avatar => avatar_url(raw),
@@ -102,7 +114,6 @@ impl Preview<'_> {
 }
 
 enum Thumbnail {
-    Loading,
     Ready {
         source: RgbImage,
         encoded: Option<(Size, EncodedPreview)>,
@@ -175,11 +186,16 @@ impl PixelMode {
     }
 }
 
+struct DownloadWorker {
+    requests: SyncSender<Url>,
+    current: Option<Url>,
+}
+
 pub(super) struct Images {
-    requests: SyncSender<(String, Url)>,
-    updates: Receiver<(String, Option<RgbImage>)>,
-    cache: HashMap<String, Thumbnail>,
-    completed: VecDeque<String>,
+    workers: Vec<DownloadWorker>,
+    updates: Receiver<(usize, Option<RgbImage>)>,
+    cache: HashMap<Url, Thumbnail>,
+    completed: VecDeque<Url>,
     picker: Picker,
     mode: PixelMode,
 }
@@ -204,28 +220,51 @@ impl Images {
             .unwrap_or_else(Picker::halfblocks),
             PixelMode::Monochrome => Picker::halfblocks(),
         };
+        Self::with_workers(picker, mode, DOWNLOAD_WORKERS, || http_client().ok())
+    }
+
+    fn with_workers(
+        picker: Picker,
+        mode: PixelMode,
+        count: usize,
+        make_client: fn() -> Option<Client>,
+    ) -> Self {
         let decode_size = if picker.protocol_type() == ProtocolType::Halfblocks {
             CHARACTER_IMAGE_SIZE
         } else {
             NATIVE_IMAGE_SIZE
         };
-        let (requests, incoming) = mpsc::sync_channel::<(String, Url)>(8);
         let (done, updates) = mpsc::channel();
-        let _ = thread::Builder::new()
-            .name("tweetctl-image-loader".into())
-            .spawn(move || {
-                let client = http_client().ok();
-                while let Ok((key, url)) = incoming.recv() {
-                    let thumbnail = client
-                        .as_ref()
-                        .and_then(|client| download(client, url, decode_size));
-                    if done.send((key, thumbnail)).is_err() {
-                        break;
+        let client = Arc::new(OnceLock::new());
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let index = workers.len();
+            let (requests, incoming) = mpsc::sync_channel::<Url>(1);
+            let done = done.clone();
+            let client = Arc::clone(&client);
+            if thread::Builder::new()
+                .name(format!("tweetctl-image-loader-{index}"))
+                .spawn(move || {
+                    while let Ok(url) = incoming.recv() {
+                        let thumbnail = client
+                            .get_or_init(make_client)
+                            .as_ref()
+                            .and_then(|client| download(client, url, decode_size));
+                        if done.send((index, thumbnail)).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+                .is_ok()
+            {
+                workers.push(DownloadWorker {
+                    requests,
+                    current: None,
+                });
+            }
+        }
         Self {
-            requests,
+            workers,
             updates,
             cache: HashMap::new(),
             completed: VecDeque::new(),
@@ -236,10 +275,13 @@ impl Images {
 
     pub(super) fn poll(&mut self) -> bool {
         let mut changed = false;
-        for (key, image) in self.updates.try_iter() {
-            self.completed.push_back(key.clone());
+        for (worker, image) in self.updates.try_iter() {
+            let Some(url) = self.workers[worker].current.take() else {
+                continue;
+            };
+            self.completed.push_back(url.clone());
             self.cache.insert(
-                key,
+                url,
                 image.map_or(Thumbnail::Unavailable, |source| Thumbnail::Ready {
                     source,
                     encoded: None,
@@ -247,17 +289,76 @@ impl Images {
             );
             changed = true;
         }
+        changed
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.workers.iter().any(|worker| worker.current.is_some())
+    }
+
+    pub(super) fn schedule(&mut self, visible: &[ImageRows], upcoming: &[Url]) {
+        let visible: Vec<_> = visible.iter().filter_map(ImageRows::url).collect();
+        self.schedule_urls(&visible, upcoming);
+    }
+
+    fn schedule_urls(&mut self, visible: &[Url], upcoming: &[Url]) {
         let capacity = if self.picker.protocol_type() == ProtocolType::Halfblocks {
             MAX_PREVIEWS
         } else {
             MAX_NATIVE_PREVIEWS
         };
-        while self.completed.len() > capacity {
-            if let Some(oldest) = self.completed.pop_front() {
-                self.cache.remove(&oldest);
+        // Keep the current window cached even when a tall terminal exceeds the normal cache size.
+        while self.completed.len() > capacity.max(visible.len() + upcoming.len()) {
+            let Some(index) = self
+                .completed
+                .iter()
+                .position(|url| !visible.contains(url) && !upcoming.contains(url))
+            else {
+                break;
+            };
+            let oldest = self
+                .completed
+                .remove(index)
+                .expect("Cache entry at known index");
+            self.cache.remove(&oldest);
+        }
+        for url in visible {
+            self.request(url);
+        }
+        let offscreen = self
+            .workers
+            .iter()
+            .filter_map(|worker| worker.current.as_ref())
+            .filter(|url| !visible.contains(url))
+            .count();
+        let slots = PREFETCH_WORKERS.min(self.workers.len().saturating_sub(1));
+        let mut available = slots.saturating_sub(offscreen);
+        for url in upcoming.iter().take(MAX_PREFETCH_IMAGES) {
+            if available == 0 {
+                break;
+            }
+            if self.request(url) {
+                available -= 1;
             }
         }
-        changed
+    }
+
+    fn request(&mut self, url: &Url) -> bool {
+        if self.cache.contains_key(url)
+            || self
+                .workers
+                .iter()
+                .any(|worker| worker.current.as_ref() == Some(url))
+        {
+            return false;
+        }
+        for worker in &mut self.workers {
+            if worker.current.is_none() && worker.requests.try_send(url.clone()).is_ok() {
+                worker.current = Some(url.clone());
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn paint(
@@ -280,29 +381,13 @@ impl Images {
                 }
                 continue;
             }
-            let Some(poster) = preview.poster.as_deref() else {
+            let Some(url) = preview.url() else {
                 if preview.row == 0 {
                     placeholder(buffer, preview.area, "Video preview · v Play");
                 }
                 continue;
             };
-            if !self.cache.contains_key(poster)
-                && let Some(url) = preview.kind.url(poster)
-            {
-                match self.requests.try_send((poster.to_owned(), url)) {
-                    Ok(()) => {
-                        self.cache.insert(poster.to_owned(), Thumbnail::Loading);
-                    }
-                    Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => {
-                        if preview.kind == ImageKind::Media && preview.row == 0 {
-                            placeholder(buffer, preview.area, "Image unavailable");
-                        }
-                        continue;
-                    }
-                }
-            }
-            match self.cache.get_mut(poster) {
+            match self.cache.get_mut(&url) {
                 Some(Thumbnail::Ready { source, encoded }) => {
                     let size = Size::new(preview.area.width, preview.height);
                     if encoded
@@ -324,10 +409,13 @@ impl Images {
                 {
                     placeholder(buffer, preview.area, "Image unavailable");
                 }
-                None | Some(Thumbnail::Loading)
-                    if preview.kind == ImageKind::Media && preview.row == 0 =>
-                {
-                    placeholder(buffer, preview.area, "Loading image…");
+                None if preview.kind == ImageKind::Media && preview.row == 0 => {
+                    let label = if self.workers.is_empty() {
+                        "Image unavailable"
+                    } else {
+                        "Loading image…"
+                    };
+                    placeholder(buffer, preview.area, label);
                 }
                 _ => {}
             }
@@ -544,13 +632,150 @@ fn braille(image: &RgbImage, x: u32, y: u32) -> char {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::{HashMap, VecDeque},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
     use image::ImageFormat;
 
     use super::{
-        Buffer, CHARACTER_IMAGE_SIZE, Client, Color, Cursor, EncodedPreview, ImageKind, ImageRows,
-        NATIVE_IMAGE_SIZE, Picker, PixelMode, ProtocolType, Rect, Rgb, RgbImage, Url, avatar_url,
-        decode, download, media_url, paint_raster, raster_size,
+        Buffer, CHARACTER_IMAGE_SIZE, Client, Color, Cursor, DOWNLOAD_WORKERS, DownloadWorker,
+        EncodedPreview, ImageKind, ImageRows, Images, NATIVE_IMAGE_SIZE, Picker, PixelMode,
+        ProtocolType, Rect, Rgb, RgbImage, Thumbnail, Url, avatar_url, decode, download, media_url,
+        paint_raster, raster_size,
     };
+
+    fn slow_images(workers: usize, prefetch: bool) -> (Duration, Duration) {
+        let server = tiny_http::Server::http(("127.0.0.1", 0)).unwrap();
+        let urls: Vec<_> = (0..6)
+            .map(|number| {
+                Url::parse(&format!("http://{}/{number}.png", server.server_addr())).unwrap()
+            })
+            .collect();
+        let mut png = Cursor::new(Vec::new());
+        RgbImage::from_pixel(2, 2, Rgb([30, 60, 90]))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let fixture = thread::spawn(move || {
+            let png = png.into_inner();
+            thread::scope(|scope| {
+                for _ in 0..6 {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap();
+                    let bytes = png.as_slice();
+                    scope.spawn(move || {
+                        thread::sleep(Duration::from_millis(150));
+                        request
+                            .respond(tiny_http::Response::from_data(bytes))
+                            .unwrap();
+                    });
+                }
+            });
+            assert!(
+                server
+                    .recv_timeout(Duration::from_millis(25))
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let mut images =
+            Images::with_workers(Picker::halfblocks(), PixelMode::Color, workers, || {
+                Client::builder().no_proxy().build().ok()
+            });
+        let (first, next) = urls.split_at(4);
+        let upcoming = if prefetch { next } else { &[] };
+        let start = Instant::now();
+        let mut wait_for = |visible: &[Url], ahead: &[Url], expected: &[Url]| {
+            loop {
+                images.poll();
+                images.schedule_urls(visible, ahead);
+                if expected
+                    .iter()
+                    .all(|url| matches!(images.cache.get(url), Some(Thumbnail::Ready { .. })))
+                {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "Fixture images did not load"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        wait_for(first, upcoming, first);
+        let first_screen = start.elapsed();
+        // Simulate reading the first screen under the same scroll cadence in both runs.
+        thread::sleep(Duration::from_millis(200));
+        let scroll = Instant::now();
+        wait_for(next, &[], next);
+        let after_scroll = scroll.elapsed();
+        fixture.join().unwrap();
+        (first_screen, after_scroll)
+    }
+
+    #[test]
+    fn downloads_visible_images_in_parallel_and_warms_the_next_screen() {
+        let (serial, cold_scroll) = slow_images(1, false);
+        let (parallel, warm_scroll) = slow_images(DOWNLOAD_WORKERS, true);
+        eprintln!(
+            "150 ms/image fixture: first four images {serial:?} → {parallel:?}; two images after scroll {cold_scroll:?} → {warm_scroll:?}"
+        );
+        assert!(parallel < serial);
+        assert!(warm_scroll < cold_scroll);
+    }
+
+    #[test]
+    fn reserves_room_for_new_visible_images_without_queuing_stale_work() {
+        let (workers, receives): (Vec<_>, Vec<_>) = (0..DOWNLOAD_WORKERS)
+            .map(|_| {
+                let (requests, tasks) = mpsc::sync_channel(1);
+                (
+                    DownloadWorker {
+                        requests,
+                        current: None,
+                    },
+                    tasks,
+                )
+            })
+            .unzip();
+        let (done, updates) = mpsc::channel();
+        let mut images = Images {
+            workers,
+            updates,
+            cache: HashMap::new(),
+            completed: VecDeque::new(),
+            picker: Picker::halfblocks(),
+            mode: PixelMode::Color,
+        };
+        let url = |name| Url::parse(&format!("https://pbs.twimg.com/media/{name}.jpg")).unwrap();
+        let first = url("first");
+        let next = url("next");
+        let second = url("second");
+        let third = url("third");
+        images.schedule_urls(
+            &[first.clone(), first.clone()],
+            &[first.clone(), second.clone(), third.clone(), url("stale")],
+        );
+        assert_eq!(receives[0].try_recv().unwrap(), first);
+        assert_eq!(receives[1].try_recv().unwrap(), second);
+        assert_eq!(receives[2].try_recv().unwrap(), third);
+        assert!(receives[3].try_recv().is_err());
+
+        images.schedule_urls(std::slice::from_ref(&next), &[]);
+        assert_eq!(receives[3].try_recv().unwrap(), next);
+        for index in 0..DOWNLOAD_WORKERS {
+            done.send((index, None)).unwrap();
+        }
+        images.poll();
+        images.schedule_urls(&[next], &[]);
+        assert!(receives.iter().all(|receiver| receiver.try_recv().is_err()));
+    }
 
     #[test]
     fn downloads_and_renders_image_pixels_from_a_fixture() {

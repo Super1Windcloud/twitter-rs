@@ -42,6 +42,7 @@ pub(super) enum Action {
 pub(super) enum Load {
     Initial(Option<String>),
     Older(String),
+    Prefetch(String),
     Refresh,
 }
 
@@ -49,7 +50,7 @@ impl Load {
     fn cursor(&self) -> Option<&str> {
         match self {
             Self::Initial(cursor) => cursor.as_deref(),
-            Self::Older(cursor) => Some(cursor),
+            Self::Older(cursor) | Self::Prefetch(cursor) => Some(cursor),
             Self::Refresh => None,
         }
     }
@@ -57,7 +58,7 @@ impl Load {
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Initial(_) => "Loading timeline…",
-            Self::Older(_) => "Loading older posts…",
+            Self::Older(_) | Self::Prefetch(_) => "Loading older posts…",
             Self::Refresh => "Refreshing timeline…",
         }
     }
@@ -85,6 +86,7 @@ pub(super) struct State {
     ids: HashSet<String>,
     used_cursors: HashSet<String>,
     retry: Option<Load>,
+    deferred_refresh: bool,
     refresh_armed: bool,
 }
 
@@ -104,6 +106,7 @@ impl State {
             ids: HashSet::new(),
             used_cursors: HashSet::new(),
             retry: None,
+            deferred_refresh: false,
             refresh_armed: true,
         }
     }
@@ -137,7 +140,7 @@ impl State {
             Load::Initial(cursor) => {
                 self.replace(posts, next, cursor);
             }
-            Load::Older(cursor) => {
+            Load::Older(cursor) | Load::Prefetch(cursor) => {
                 self.append_posts(posts);
                 self.used_cursors.insert(cursor);
                 self.next =
@@ -227,6 +230,28 @@ impl State {
         self.top == self.bottom(viewport)
     }
 
+    pub(super) fn near_bottom(&self, viewport: Viewport) -> bool {
+        viewport.height > 0
+            && self.top
+                >= self.bottom(Viewport {
+                    height: viewport.height.saturating_mul(2),
+                    ..viewport
+                })
+    }
+
+    pub(super) fn can_interact(&self) -> bool {
+        self.writing.is_none() && matches!(self.pending, None | Some(Load::Prefetch(_)))
+    }
+
+    pub(super) fn take_deferred_refresh(&mut self) -> Option<Load> {
+        if self.deferred_refresh && self.pending.is_none() && self.writing.is_none() {
+            self.deferred_refresh = false;
+            Some(Load::Refresh)
+        } else {
+            None
+        }
+    }
+
     fn refresh_engagement(&mut self, fresh: &[Value]) {
         for update in fresh {
             let Some(id) = post_id(update) else { continue };
@@ -311,7 +336,7 @@ impl State {
     }
 
     fn start_interaction(&mut self, loader: &Loader, id: String, interaction: Interaction) {
-        if self.pending.is_some() || self.writing.is_some() {
+        if !self.can_interact() {
             return;
         }
         let label = match interaction {
@@ -413,6 +438,9 @@ impl State {
             Action::Refresh if can_load => {
                 load = Some(self.retry.take().unwrap_or(Load::Refresh));
             }
+            Action::Refresh if matches!(self.pending, Some(Load::Prefetch(_))) => {
+                self.deferred_refresh = true;
+            }
             Action::ToggleImages => {
                 if let Some(media) = &mut self.media {
                     media.images = !media.images;
@@ -431,6 +459,15 @@ impl State {
         }
         if self.top != Position::default() {
             self.refresh_armed = true;
+        }
+        if can_load
+            && load.is_none()
+            && self.retry.is_none()
+            && matches!(action, Action::Down(_) | Action::NextPost)
+            && self.top > previous_top
+            && self.near_bottom(viewport)
+        {
+            load = self.next.clone().map(Load::Prefetch);
         }
         if can_load { load } else { None }
     }
@@ -572,28 +609,33 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_loads_older_posts_once_and_keeps_the_preceding_rows() {
+    fn scrolling_prefetches_older_posts_once_without_moving_the_view() {
         let mut state = State::new(TimeStyle::Relative);
         state.complete(
             Load::Initial(None),
-            Ok((vec![post("5"), post("4")], Some("a".into()))),
+            Ok((vec![post("6"), post("5"), post("4")], Some("a".into()))),
         );
         assert_eq!(state.act(Action::Down(1), VIEW, true), None);
-        let load = state.act(Action::Down(100), VIEW, true).unwrap();
-        assert_eq!(load, Load::Older("a".into()));
-        let anchor = state.top;
+        let load = state.act(Action::Down(3), VIEW, true).unwrap();
+        assert_eq!(load, Load::Prefetch("a".into()));
+        assert!(!state.at_bottom(VIEW));
 
         state.pending = Some(load);
-        assert_eq!(state.act(Action::Down(100), VIEW, true), None);
+        assert!(state.can_interact());
+        assert_eq!(state.act(Action::Down(1), VIEW, true), None);
+        let anchor = state.top;
+        assert_eq!(state.act(Action::Refresh, VIEW, true), None);
+        assert_eq!(state.take_deferred_refresh(), None);
         let load = state.pending.take().unwrap();
         state.complete(load, Ok((vec![post("4"), post("3")], Some("b".into()))));
-        assert_eq!(ids(&state), ["5", "4", "3"]);
+        assert_eq!(ids(&state), ["6", "5", "4", "3"]);
         assert_eq!(state.top, anchor);
+        assert_eq!(state.take_deferred_refresh(), Some(Load::Refresh));
 
         let load = state.act(Action::Bottom, VIEW, true).unwrap();
         assert_eq!(load, Load::Older("b".into()));
         state.complete(load, Ok((vec![post("2")], Some("a".into()))));
-        assert_eq!(ids(&state), ["5", "4", "3", "2"]);
+        assert_eq!(ids(&state), ["6", "5", "4", "3", "2"]);
         assert_eq!(state.act(Action::Bottom, VIEW, true), None);
     }
 

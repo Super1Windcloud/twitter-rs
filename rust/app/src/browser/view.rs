@@ -16,7 +16,9 @@ use crate::{
 };
 
 use super::{
-    images::{ImageKind, ImageRows, MediaVisibility, Preview, avatar_url, previews},
+    images::{
+        ImageKind, ImageRows, MAX_PREFETCH_IMAGES, MediaVisibility, Preview, avatar_url, previews,
+    },
     state::{Action, Draft, REPLY_LIMIT, State},
 };
 
@@ -47,6 +49,7 @@ pub(super) struct Rendered {
     pub viewport: Viewport,
     pub text_area: Rect,
     pub images: Vec<ImageRows>,
+    pub upcoming_images: Vec<Url>,
     hits: Vec<(Rect, Click)>,
     indented_text: Vec<Rect>,
 }
@@ -151,6 +154,28 @@ impl PostRows<'_> {
     pub(super) fn len(&self) -> usize {
         self.lines.len()
     }
+
+    fn upcoming_images(&self, start: usize, end: usize) -> impl Iterator<Item = Url> {
+        self.avatar
+            .iter()
+            .filter(move |_| start < usize::from(AVATAR_HEIGHT))
+            .cloned()
+            .chain(
+                self.lines[start..end]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| {
+                        let PostRow::Image { preview, row, .. } = row else {
+                            return None;
+                        };
+                        if index == 0 || *row == 0 {
+                            preview.poster.and_then(|url| ImageKind::Media.url(url))
+                        } else {
+                            None
+                        }
+                    }),
+            )
+    }
 }
 
 pub(super) fn render(
@@ -210,8 +235,17 @@ pub(super) fn render(
     frame.render_widget(Paragraph::new(heading), header.inner(margin));
 
     let mut visible = Vec::with_capacity(viewport.height);
+    let mut ahead = if area.width > 0
+        && state.media.is_some_and(|media| media.images)
+        && state.draft.is_none()
+        && login_url.is_none()
+    {
+        viewport.height
+    } else {
+        0
+    };
     let selecting = online && state.draft.is_none() && login_url.is_none();
-    let actions_enabled = selecting && state.pending.is_none() && state.writing.is_none();
+    let actions_enabled = selecting && state.can_interact();
     for (index, post) in state.posts.iter().enumerate().skip(state.top.post) {
         let skip = if index == state.top.post {
             state.top.line
@@ -220,6 +254,26 @@ pub(super) fn render(
         };
         let post_rows = state.post_rows(post, viewport.width);
         let available = viewport.height - visible.len();
+        let start = skip + available;
+        let rows_ahead = post_rows.len().saturating_sub(start).min(ahead);
+        if rows_ahead > 0 {
+            ahead -= rows_ahead;
+            for url in post_rows.upcoming_images(start, start + rows_ahead) {
+                if !rendered.upcoming_images.contains(&url) {
+                    rendered.upcoming_images.push(url);
+                }
+                if rendered.upcoming_images.len() == MAX_PREFETCH_IMAGES {
+                    ahead = 0;
+                    break;
+                }
+            }
+        }
+        if available == 0 {
+            if ahead == 0 {
+                break;
+            }
+            continue;
+        }
         let indent = if let Some(avatar) = post_rows.avatar {
             let y = area.y + visible.len() as u16;
             let visible_rows = post_rows.lines.len().saturating_sub(skip).min(available);
@@ -295,7 +349,7 @@ pub(super) fn render(
             }
             visible.push(line);
         }
-        if visible.len() == viewport.height {
+        if visible.len() == viewport.height && ahead == 0 {
             break;
         }
     }
@@ -566,6 +620,42 @@ mod tests {
 
     use super::{Click, ImageKind, Rect, Rendered, State, TimeStyle, render};
     use crate::browser::state::{Action, Load};
+
+    #[test]
+    fn prefetches_only_the_next_screen_without_creating_visible_hit_targets() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.media = Some(Default::default());
+        let avatar = |id| format!("https://pbs.twimg.com/profile_images/{id}/avatar.jpg");
+        let photo = "https://pbs.twimg.com/media/upcoming.jpg";
+        state.complete(Load::Initial(None), Ok((vec![
+            json!({"id":"1", "text":"Visible post", "author":{"profileImageUrl":avatar(1)}}),
+            json!({"id":"2", "text":"Upcoming post", "author":{"profileImageUrl":avatar(2)},
+                "media":[{"type":"photo", "url":photo, "width":800, "height":20}]}),
+            json!({"id":"3", "text":"Distant post", "author":{"profileImageUrl":avatar(3)}}),
+        ], None)));
+        let mut rendered = Rendered::default();
+        terminal
+            .draw(|frame| rendered = render(frame, "Timeline", &mut state, false, None))
+            .unwrap();
+        assert_eq!(rendered.images.len(), 1);
+        assert_eq!(rendered.images[0].post, 0);
+        assert_eq!(
+            rendered
+                .upcoming_images
+                .iter()
+                .map(reqwest::Url::as_str)
+                .collect::<Vec<_>>(),
+            [avatar(2), format!("{photo}?name=small")]
+        );
+        assert!(rendered.hits.is_empty());
+
+        state.act(Action::ToggleImages, rendered.viewport, false);
+        terminal
+            .draw(|frame| rendered = render(frame, "Timeline", &mut state, false, None))
+            .unwrap();
+        assert!(rendered.upcoming_images.is_empty());
+    }
 
     #[test]
     fn author_avatar_stays_beside_the_post_and_clips_while_scrolling() {

@@ -68,11 +68,11 @@ tweetctl feed --type following --interactive
 tweetctl feed --interactive --input exported.json
 ```
 
-Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling to the bottom loads older posts while the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
+Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. As you scroll within one screen of the bottom, Tweetctl fetches the next batch when the server provides a continuation cursor. Scroll up past the top or press `r` to refresh, and press `q` or Esc to exit. If a request fails, press `r` to retry it. If a refreshed page has no overlap with the loaded posts, browsing resumes from that newer page.
 
 Drag with the left mouse button to select timeline text. Press `Ctrl+Y` to copy the selection. Copy uses the macOS clipboard locally and requires terminal OSC 52 clipboard support on other systems.
 
-Online and browser timelines load author avatars, photos, and video posters as they enter the viewport. Avatars appear beside the author's handle when the terminal has room. `ratatui-image` detects Kitty, Sixel, or iTerm2 graphics where available and uses true-color half-blocks on terminals such as Zed. With `NO_COLOR`, previews use monochrome Braille dots. To enable color and graphics detection for one run, use `env -u NO_COLOR tweetctl`. The JSON-file timeline stays offline.
+Online and browser timelines download up to four images in parallel. Visible avatars, photos, and video posters take priority, and spare capacity preloads images up to one screen ahead. Avatars appear beside the author's handle when the terminal has room. `ratatui-image` detects Kitty, Sixel, or iTerm2 graphics where available and uses true-color half-blocks on terminals such as Zed. With `NO_COLOR`, previews use monochrome Braille dots. To enable color and graphics detection for one run, use `env -u NO_COLOR tweetctl`. The JSON-file timeline stays offline.
 
 A playable video can be previewed in its thumbnail area for up to 30 seconds at 10 fps. Click the video or press `v` to start a muted preview. Press `v` again to stop it. Scrolling the video out of view stops the preview. Video decoding uses `ffmpeg` from `PATH`.
 
@@ -96,7 +96,7 @@ tweetctl feed --from-browser --interactive
 
 In the source checkout, `just interactive` opens the same timeline with the local build.
 
-Open your signed-in X timeline and allow the extension to access `x.com` or `twitter.com`. The extension connects automatically when the terminal is waiting. If X is already open, the extension retries about every 30 seconds. Click **Tweetctl** in an X tab to choose that tab manually. When you scroll to the bottom in the terminal, Tweetctl advances the connected X tab in small steps and appends newly loaded posts. `--max` limits how many posts appear per batch. If X has not loaded more posts yet, scroll down again to retry.
+Open your signed-in X timeline and allow the extension to access `x.com` or `twitter.com`. The extension connects automatically when the terminal is waiting. If X is already open, the extension retries about every 30 seconds. Click **Tweetctl** in an X tab to choose that tab manually. When you scroll near the bottom in the terminal, Tweetctl appends a batch of posts. If it needs more posts, it advances the connected X tab in small steps. `--max` limits how many posts appear per batch. If X has not loaded more posts yet, scroll to the bottom to retry.
 
 The extension reads post IDs, handles, timestamps, text, author avatar URLs, and media links from the connected tab. The terminal fetches thumbnails from X's image CDN and can play MP4 or HLS links available on X's video CDN. If a post only shows a poster, start the video in the X tab and click **Tweetctl** again so it can look for the stream URL. To update an already loaded extension, run `tweetctl browser-setup` and reload the extension on the browser's extension management page.
 

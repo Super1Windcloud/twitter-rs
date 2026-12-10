@@ -37,7 +37,7 @@ use self::{
     selection::{TextSelection, copy_to_clipboard},
     state::{Action, Load, State},
     video::Playback,
-    view::{Click, Rendered},
+    view::{Click, Rendered, Viewport},
 };
 
 const VIDEO_LOADING: &str = "Loading video preview…";
@@ -71,6 +71,17 @@ enum BrowserPaging {
     AwaitingTab,
     Ready,
     Loading,
+    RetryAtBottom,
+}
+
+impl BrowserPaging {
+    fn should_request(&self, state: &State, viewport: Viewport, moved_down: bool) -> bool {
+        match self {
+            Self::Ready => state.at_bottom(viewport) || (moved_down && state.near_bottom(viewport)),
+            Self::RetryAtBottom => state.at_bottom(viewport),
+            Self::AwaitingTab | Self::Loading => false,
+        }
+    }
 }
 
 pub(crate) fn online(
@@ -142,9 +153,14 @@ fn run(
             match update {
                 Ok(Update::Posts(posts)) => {
                     let added = state.append_browser_posts(posts);
-                    state.message = (added == 0 && browser_paging == BrowserPaging::Loading)
-                        .then(|| "No new browser posts yet. Scroll down to retry.".into());
-                    browser_paging = BrowserPaging::Ready;
+                    if added == 0 && browser_paging == BrowserPaging::Loading {
+                        state.message =
+                            Some("No new browser posts yet. Scroll to the bottom to retry.".into());
+                        browser_paging = BrowserPaging::RetryAtBottom;
+                    } else {
+                        state.message = None;
+                        browser_paging = BrowserPaging::Ready;
+                    }
                 }
                 Ok(Update::Disconnected) => {
                     state.message = Some("Browser disconnected. Waiting for an X tab…".into());
@@ -218,6 +234,12 @@ fn run(
                 }
             }
         }
+        if let Some(loader) = &loader
+            && let Some(refresh) = state.take_deferred_refresh()
+        {
+            state.start(loader, refresh);
+            dirty = true;
+        }
         if dirty {
             // A layout change can move text or change which actions a row offers.
             pressed = None;
@@ -269,6 +291,7 @@ fn run(
                     }
                     selected_text = selection.paint(frame.buffer_mut(), &rendered);
                     if let Some(images) = &mut images {
+                        images.schedule(&rendered.images, &rendered.upcoming_images);
                         images.paint(frame.buffer_mut(), &rendered.images, playback.as_ref());
                     }
                 })
@@ -277,7 +300,12 @@ fn run(
             mouse_dirty = stopped;
         }
 
-        if !event::poll(Duration::from_millis(80)).map_err(terminal_error)? {
+        let poll_interval = if images.as_ref().is_some_and(Images::is_loading) {
+            25
+        } else {
+            80
+        };
+        if !event::poll(Duration::from_millis(poll_interval)).map_err(terminal_error)? {
             continue;
         }
         let input = event::read().map_err(terminal_error)?;
@@ -380,20 +408,19 @@ fn run(
                     if loader.is_some()
                         && login.is_none()
                         && viewport.height > 0
-                        && state.pending.is_none()
-                        && state.writing.is_none() =>
+                        && state.can_interact() =>
                 {
                     state.open_reply()
                 }
                 _ => {
+                    let previous_top = state.top;
                     let next = state.act(action, viewport, loader.is_some());
                     if let (Some(loader), Some(load)) = (&loader, next) {
                         state.start(loader, load);
                     }
                     if let Some(inbox) = &inbox
-                        && browser_paging == BrowserPaging::Ready
                         && matches!(action, Action::Down(_) | Action::Bottom)
-                        && state.at_bottom(viewport)
+                        && browser_paging.should_request(&state, viewport, state.top > previous_top)
                     {
                         match inbox.request_next() {
                             Ok(()) => {
@@ -572,10 +599,35 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Action, Click, Event, KeyCode, KeyModifiers, Load, Loader, MouseButton, MouseEventKind,
-        Rendered, State, TextSelection, TimeStyle, action, edit_reply, mouse_click, view,
+        Action, BrowserPaging, Click, Event, KeyCode, KeyModifiers, Load, Loader, MouseButton,
+        MouseEventKind, Rendered, State, TextSelection, TimeStyle, Viewport, action, edit_reply,
+        mouse_click, view,
     };
     use crate::feed::{Interaction, Request};
+
+    #[test]
+    fn browser_prefetch_requires_downward_movement_and_waits_to_retry_at_bottom() {
+        let mut state = State::new(TimeStyle::Relative);
+        state.append_browser_posts(
+            (1..=3)
+                .map(|id| json!({"id":id.to_string(), "text":"Post"}))
+                .collect(),
+        );
+        let viewport = Viewport {
+            width: 35,
+            height: 4,
+        };
+        state.act(Action::Down(1), viewport, false);
+        assert!(!BrowserPaging::Ready.should_request(&state, viewport, true));
+        state.act(Action::Down(3), viewport, false);
+        assert!(!state.at_bottom(viewport));
+        assert!(!BrowserPaging::Ready.should_request(&state, viewport, false));
+        assert!(BrowserPaging::Ready.should_request(&state, viewport, true));
+        assert!(!BrowserPaging::Loading.should_request(&state, viewport, true));
+        assert!(!BrowserPaging::RetryAtBottom.should_request(&state, viewport, true));
+        state.act(Action::Bottom, viewport, false);
+        assert!(BrowserPaging::RetryAtBottom.should_request(&state, viewport, true));
+    }
 
     #[test]
     fn media_shortcuts_independently_update_previews_and_mouse_targets() {
