@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::Paragraph,
 };
+use reqwest::Url;
 use serde_json::Value;
 
 use crate::{
@@ -15,9 +16,14 @@ use crate::{
 };
 
 use super::{
-    images::{ImageRows, MediaVisibility, Preview, previews},
+    images::{ImageKind, ImageRows, MediaVisibility, Preview, avatar_url, previews},
     state::{Action, Draft, REPLY_LIMIT, State},
 };
+
+const AVATAR_WIDTH: u16 = 4;
+const AVATAR_HEIGHT: u16 = 2;
+const AVATAR_INDENT: u16 = AVATAR_WIDTH + 1;
+const AVATAR_MIN_WIDTH: usize = 24;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Viewport {
@@ -42,9 +48,17 @@ pub(super) struct Rendered {
     pub text_area: Rect,
     pub images: Vec<ImageRows>,
     hits: Vec<(Rect, Click)>,
+    indented_text: Vec<Rect>,
 }
 
 impl Rendered {
+    pub(super) fn text_left(&self, row: u16) -> u16 {
+        self.indented_text
+            .iter()
+            .find(|area| (area.top()..area.bottom()).contains(&row))
+            .map_or(self.text_area.x, |area| area.x)
+    }
+
     pub fn target(&self, column: u16, row: u16) -> Option<Click> {
         let position = Position::new(column, row);
         if let Some(index) = self
@@ -61,6 +75,7 @@ impl Rendered {
 
     fn image_row(&mut self, area: Rect, post: usize, preview: Preview<'_>, row: u16, height: u16) {
         if let Some(last) = self.images.last_mut()
+            && last.kind == ImageKind::Media
             && last.post == post
             && last.poster.as_deref() == preview.poster
             && last.video.as_deref() == preview.video
@@ -70,6 +85,7 @@ impl Rendered {
             last.area.height += 1;
         } else {
             self.images.push(ImageRows {
+                kind: ImageKind::Media,
                 poster: preview.poster.map(str::to_owned),
                 video: preview.video.map(str::to_owned),
                 post,
@@ -115,7 +131,7 @@ impl Rendered {
     }
 }
 
-pub(super) enum PostRow<'a> {
+enum PostRow<'a> {
     Text(Line<'static>),
     Image {
         preview: Preview<'a>,
@@ -124,6 +140,17 @@ pub(super) enum PostRow<'a> {
     },
     Engagement,
     Gap,
+}
+
+pub(super) struct PostRows<'a> {
+    avatar: Option<Url>,
+    lines: Vec<PostRow<'a>>,
+}
+
+impl PostRows<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.lines.len()
+    }
 }
 
 pub(super) fn render(
@@ -191,26 +218,51 @@ pub(super) fn render(
         } else {
             0
         };
-        for row in state
-            .post_rows(post, viewport.width)
-            .into_iter()
-            .skip(skip)
-            .take(viewport.height - visible.len())
-        {
+        let post_rows = state.post_rows(post, viewport.width);
+        let available = viewport.height - visible.len();
+        let indent = if let Some(avatar) = post_rows.avatar {
+            let y = area.y + visible.len() as u16;
+            let visible_rows = post_rows.lines.len().saturating_sub(skip).min(available);
+            rendered.indented_text.push(Rect::new(
+                area.x + AVATAR_INDENT,
+                y,
+                area.width - AVATAR_INDENT,
+                visible_rows as u16,
+            ));
+            let height = usize::from(AVATAR_HEIGHT)
+                .saturating_sub(skip)
+                .min(available);
+            if height > 0 {
+                rendered.images.push(ImageRows {
+                    kind: ImageKind::Avatar,
+                    poster: Some(avatar.into()),
+                    video: None,
+                    post: index,
+                    row: skip as u16,
+                    area: Rect::new(area.x, y, AVATAR_WIDTH, height as u16),
+                    height: AVATAR_HEIGHT,
+                });
+            }
+            AVATAR_INDENT
+        } else {
+            0
+        };
+        for row in post_rows.lines.into_iter().skip(skip).take(available) {
             let area = Rect::new(area.x, area.y + visible.len() as u16, area.width, 1);
-            let line = match row {
+            let text_area = Rect::new(area.x + indent, area.y, area.width - indent, 1);
+            let mut line = match row {
                 PostRow::Text(line) => line,
                 PostRow::Image {
                     preview,
                     row,
                     height,
                 } => {
-                    rendered.image_row(area, index, preview, row, height);
+                    rendered.image_row(text_area, index, preview, row, height);
                     Line::default()
                 }
                 PostRow::Engagement if online => {
-                    let buttons = post_buttons(post, index, area.width);
-                    let mut line = rendered.buttons(area, &buttons, actions_enabled);
+                    let buttons = post_buttons(post, index, text_area.width);
+                    let mut line = rendered.buttons(text_area, &buttons, actions_enabled);
                     line.push_span("   ");
                     line.push_span(metrics(post));
                     line
@@ -221,6 +273,10 @@ pub(super) fn render(
                     continue;
                 }
             };
+            if indent > 0 && !line.spans.is_empty() {
+                line.spans
+                    .insert(0, Span::raw(" ".repeat(usize::from(indent))));
+            }
             if selecting {
                 rendered.hits.push((
                     area,
@@ -406,8 +462,19 @@ pub(super) fn rows(
     width: usize,
     time: TimeStyle,
     media: Option<MediaVisibility>,
-) -> Vec<PostRow<'_>> {
+) -> PostRows<'_> {
     let author = &post["author"];
+    let avatar = if width >= AVATAR_MIN_WIDTH && media.is_some_and(|media| media.images) {
+        author["profileImageUrl"].as_str().and_then(avatar_url)
+    } else {
+        None
+    };
+    let width = width
+        - if avatar.is_some() {
+            usize::from(AVATAR_INDENT)
+        } else {
+            0
+        };
     let handle = one_line(text(author, "screenName"));
     let timestamp = one_line(&format_time(text(post, "createdAt"), time));
     let verified = if author["verified"] == true {
@@ -471,7 +538,7 @@ pub(super) fn rows(
         }
     }
     lines.extend([PostRow::Engagement, PostRow::Gap]);
-    lines
+    PostRows { avatar, lines }
 }
 
 fn metrics(post: &Value) -> Span<'static> {
@@ -497,8 +564,58 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use serde_json::json;
 
-    use super::{Click, Rendered, State, TimeStyle, render};
+    use super::{Click, ImageKind, Rect, Rendered, State, TimeStyle, render};
     use crate::browser::state::{Action, Load};
+
+    #[test]
+    fn author_avatar_stays_beside_the_post_and_clips_while_scrolling() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 9)).unwrap();
+        let mut state = State::new(TimeStyle::Relative);
+        state.media = Some(Default::default());
+        state.complete(Load::Initial(None), Ok((vec![json!({
+            "id":"1", "text":"First line\nSecond line\nThird line\nFourth line",
+            "author":{"screenName":"demo", "profileImageUrl":"https://pbs.twimg.com/profile_images/123/demo.jpg"},
+        })], None)));
+        let draw = |terminal: &mut Terminal<TestBackend>, state: &mut State| {
+            let mut rendered = Rendered::default();
+            terminal
+                .draw(|frame| rendered = render(frame, "Timeline", state, true, None))
+                .unwrap();
+            rendered
+        };
+
+        let rendered = draw(&mut terminal, &mut state);
+        let [avatar] = rendered.images.as_slice() else {
+            panic!("Expected one visible author avatar");
+        };
+        assert!(avatar.kind == ImageKind::Avatar);
+        assert_eq!(avatar.area, Rect::new(2, 2, 4, 2));
+        assert_eq!(terminal.backend().buffer()[(7, 2)].symbol(), "@");
+        assert_eq!(rendered.text_left(3), 7);
+        assert_eq!(
+            rendered.target(2, 2),
+            Some(Click::Post {
+                index: 0,
+                action: None
+            })
+        );
+
+        state.act(Action::Down(1), rendered.viewport, false);
+        let rendered = draw(&mut terminal, &mut state);
+        assert_eq!(rendered.images[0].row, 1);
+        assert_eq!(rendered.images[0].area, Rect::new(2, 2, 4, 1));
+
+        state.act(Action::ToggleImages, rendered.viewport, false);
+        let rendered = draw(&mut terminal, &mut state);
+        assert!(rendered.images.is_empty());
+        assert_eq!(rendered.text_left(2), 2);
+
+        state.act(Action::ToggleImages, rendered.viewport, false);
+        let mut narrow = Terminal::new(TestBackend::new(23, 9)).unwrap();
+        let rendered = draw(&mut narrow, &mut state);
+        assert!(rendered.images.is_empty());
+        assert_eq!(rendered.text_left(2), 2);
+    }
 
     #[test]
     fn preview_rows_scroll_with_the_post_and_clip_to_the_viewport() {

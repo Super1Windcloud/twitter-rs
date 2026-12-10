@@ -21,6 +21,7 @@ impl TextSelection {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.selection = None;
                 let on_text = frame.text_area.contains(position)
+                    && position.x >= frame.text_left(position.y)
                     && matches!(
                         frame.target(position.x, position.y),
                         None | Some(Click::Post { action: None, .. })
@@ -46,7 +47,8 @@ impl TextSelection {
         self.selection != previous
     }
 
-    pub(super) fn paint(&self, buffer: &mut Buffer, area: Rect) -> Option<String> {
+    pub(super) fn paint(&self, buffer: &mut Buffer, frame: &Rendered) -> Option<String> {
+        let area = frame.text_area;
         let (mut start, mut end) = self.selection?;
         if (start.y, start.x) > (end.y, end.x) {
             std::mem::swap(&mut start, &mut end);
@@ -57,13 +59,15 @@ impl TextSelection {
         let mut selected = String::new();
         let highlight = Style::new().fg(Color::Black).bg(Color::LightCyan);
         for row in start.y..=end.y {
-            let left = if row == start.y { start.x } else { area.left() };
+            let text_left = frame.text_left(row);
+            let row_area = Rect::new(text_left, row, area.right() - text_left, 1);
+            let left = if row == start.y { start.x } else { text_left };
             let right = if row == end.y {
                 end.x
             } else {
                 area.right() - 1
             };
-            let mut cells = row_cells(buffer, area, row)
+            let mut cells = row_cells(buffer, row_area, row)
                 .filter(|&(first, last, _)| last >= left && first <= right)
                 .peekable();
             if let Some(&(first, _, _)) = cells.peek() {

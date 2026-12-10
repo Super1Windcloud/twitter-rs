@@ -62,6 +62,8 @@ struct Post {
     handle: String,
     text: String,
     timestamp: Option<String>,
+    #[serde(rename = "avatarUrl")]
+    avatar_url: Option<String>,
     #[serde(default)]
     images: Vec<ImportedImage>,
     video: Option<ImportedVideo>,
@@ -320,6 +322,9 @@ fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
                 "text": post.text,
                 "createdAt": created_at,
             });
+            if let Some(avatar) = post.avatar_url {
+                post_data["author"]["profileImageUrl"] = json!(avatar);
+            }
             if !post.images.is_empty() || post.video.is_some() {
                 let mut media: Vec<_> = post.images.into_iter().take(4).map(|image| json!({
                     "type": "photo", "url": image.url, "width": image.width, "height": image.height,
@@ -486,6 +491,7 @@ mod tests {
         let mut snapshot = Vec::new();
         let posts = json!({"posts": [
             {"id":"42","handle":"demo","text":"浏览器 👋\nnext line","timestamp":"2026-12-08T10:30:00.000Z",
+                "avatarUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg",
                 "images":[{"url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}]},
             {"id":"43","handle":"another","text":"second post",
                 "video":{"url":"https://video.twimg.com/tweet_video/demo.mp4",
@@ -506,7 +512,8 @@ mod tests {
         assert_eq!(
             posts,
             vec![json!({
-                "id":"42", "author":{"screenName":"demo"}, "text":"浏览器 👋\nnext line",
+                "id":"42", "text":"浏览器 👋\nnext line",
+                "author":{"screenName":"demo", "profileImageUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg"},
                 "createdAt":"Tue Dec 08 10:30:00 +0000 2026",
                 "media":[{"type":"photo","url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}],
             })]
@@ -517,6 +524,7 @@ mod tests {
             panic!("Expected the buffered post without scrolling the X tab");
         };
         assert_eq!(posts[0]["id"], "43");
+        assert_eq!(posts[0]["author"], json!({"screenName":"another"}));
         assert_eq!(
             posts[0]["media"][0],
             json!({

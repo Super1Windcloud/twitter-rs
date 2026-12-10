@@ -50,12 +50,28 @@ impl Default for MediaVisibility {
 }
 
 pub(super) struct ImageRows {
+    pub kind: ImageKind,
     pub poster: Option<String>,
     pub video: Option<String>,
     pub post: usize,
     pub row: u16,
     pub area: Rect,
     pub height: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageKind {
+    Media,
+    Avatar,
+}
+
+impl ImageKind {
+    fn url(self, raw: &str) -> Option<Url> {
+        match self {
+            Self::Media => media_url(raw),
+            Self::Avatar => avatar_url(raw),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -271,7 +287,7 @@ impl Images {
                 continue;
             };
             if !self.cache.contains_key(poster)
-                && let Some(url) = media_url(poster)
+                && let Some(url) = preview.kind.url(poster)
             {
                 match self.requests.try_send((poster.to_owned(), url)) {
                     Ok(()) => {
@@ -279,7 +295,7 @@ impl Images {
                     }
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => {
-                        if preview.row == 0 {
+                        if preview.kind == ImageKind::Media && preview.row == 0 {
                             placeholder(buffer, preview.area, "Image unavailable");
                         }
                         continue;
@@ -303,10 +319,14 @@ impl Images {
                     });
                     image.paint(buffer, preview, self.mode);
                 }
-                Some(Thumbnail::Unavailable) if preview.row == 0 => {
+                Some(Thumbnail::Unavailable)
+                    if preview.kind == ImageKind::Media && preview.row == 0 =>
+                {
                     placeholder(buffer, preview.area, "Image unavailable");
                 }
-                None | Some(Thumbnail::Loading) if preview.row == 0 => {
+                None | Some(Thumbnail::Loading)
+                    if preview.kind == ImageKind::Media && preview.row == 0 =>
+                {
                     placeholder(buffer, preview.area, "Loading image…");
                 }
                 _ => {}
@@ -352,14 +372,43 @@ pub(super) fn previews(
         .take(4)
 }
 
-fn media_url(raw: &str) -> Option<Url> {
+fn https_image_url(raw: &str) -> Option<Url> {
     let mut url = Url::parse(raw).ok()?;
     if url.scheme() != "https"
-        || url.host_str() != Some("pbs.twimg.com")
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
     {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url)
+}
+
+pub(super) fn avatar_url(raw: &str) -> Option<Url> {
+    let mut url = https_image_url(raw)?;
+    let mut segments = url.path_segments()?;
+    match (
+        url.host_str()?,
+        segments.next()?,
+        segments.next()?,
+        segments.next()?,
+    ) {
+        ("pbs.twimg.com", "profile_images", id, file) if !id.is_empty() && !file.is_empty() => {}
+        ("abs.twimg.com" | "pbs.twimg.com", "sticky", "default_profile_images", file)
+            if !file.is_empty() => {}
+        _ => return None,
+    }
+    if segments.next().is_some() {
+        return None;
+    }
+    url.set_query(None);
+    Some(url)
+}
+
+fn media_url(raw: &str) -> Option<Url> {
+    let mut url = https_image_url(raw)?;
+    if url.host_str() != Some("pbs.twimg.com") {
         return None;
     }
     match url.path_segments()?.next()? {
@@ -378,7 +427,6 @@ fn media_url(raw: &str) -> Option<Url> {
         "ext_tw_video_thumb" | "tweet_video_thumb" | "amplify_video_thumb" => url.set_query(None),
         _ => return None,
     }
-    url.set_fragment(None);
     Some(url)
 }
 
@@ -499,9 +547,9 @@ mod tests {
     use image::ImageFormat;
 
     use super::{
-        Buffer, CHARACTER_IMAGE_SIZE, Client, Color, Cursor, EncodedPreview, ImageRows,
-        NATIVE_IMAGE_SIZE, Picker, PixelMode, ProtocolType, Rect, Rgb, RgbImage, Url, decode,
-        download, media_url, paint_raster, raster_size,
+        Buffer, CHARACTER_IMAGE_SIZE, Client, Color, Cursor, EncodedPreview, ImageKind, ImageRows,
+        NATIVE_IMAGE_SIZE, Picker, PixelMode, ProtocolType, Rect, Rgb, RgbImage, Url, avatar_url,
+        decode, download, media_url, paint_raster, raster_size,
     };
 
     #[test]
@@ -540,6 +588,7 @@ mod tests {
         paint_raster(
             &mut buffer,
             &ImageRows {
+                kind: ImageKind::Media,
                 poster: Some(url),
                 video: None,
                 post: 0,
@@ -571,6 +620,7 @@ mod tests {
         );
 
         let preview = ImageRows {
+            kind: ImageKind::Media,
             poster: None,
             video: None,
             post: 0,
@@ -593,6 +643,7 @@ mod tests {
             _ => Rgb([0, 0, 255]),
         });
         let preview = ImageRows {
+            kind: ImageKind::Media,
             poster: None,
             video: None,
             post: 0,
@@ -642,6 +693,7 @@ mod tests {
         paint_raster(
             &mut buffer,
             &ImageRows {
+                kind: ImageKind::Media,
                 poster: None,
                 video: None,
                 post: 0,
@@ -669,5 +721,29 @@ mod tests {
         assert!(media_url("https://pbs.twimg.com:8443/media/sample").is_none());
         assert!(media_url("http://127.0.0.1/media/sample").is_none());
         assert!(media_url("https://pbs.twimg.com/profile_images/sample").is_none());
+    }
+
+    #[test]
+    fn restricts_avatar_requests_to_profile_paths_on_x_image_hosts() {
+        let profile = "https://pbs.twimg.com/profile_images/123/avatar_normal.jpg";
+        assert_eq!(
+            avatar_url(&format!("{profile}?extra=1#avatar"))
+                .unwrap()
+                .as_str(),
+            profile
+        );
+        let default =
+            "https://abs.twimg.com/sticky/default_profile_images/default_profile_normal.png";
+        assert_eq!(avatar_url(default).unwrap().as_str(), default);
+        for invalid in [
+            "http://pbs.twimg.com/profile_images/123/avatar.jpg",
+            "https://pbs.twimg.com.evil.example/profile_images/123/avatar.jpg",
+            "https://user@pbs.twimg.com/profile_images/123/avatar.jpg",
+            "https://pbs.twimg.com:8443/profile_images/123/avatar.jpg",
+            "https://pbs.twimg.com/media/avatar.jpg",
+            "https://abs.twimg.com/profile_images/123/avatar.jpg",
+        ] {
+            assert!(avatar_url(invalid).is_none(), "Accepted {invalid}");
+        }
     }
 }

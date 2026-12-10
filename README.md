@@ -72,11 +72,11 @@ Use the mouse wheel, arrow keys, or Page Up and Page Down to browse. Scrolling t
 
 Drag with the left mouse button to select timeline text. Press `Ctrl+Y` to copy the selection. Copy uses the macOS clipboard locally and requires terminal OSC 52 clipboard support on other systems.
 
-Online and browser timelines load photos and video posters as they enter the viewport. `ratatui-image` detects Kitty, Sixel, or iTerm2 graphics where available and uses true-color half-blocks on terminals such as Zed. With `NO_COLOR`, previews use monochrome Braille dots. To enable color and graphics detection for one run, use `env -u NO_COLOR tweetctl`. The JSON-file timeline stays offline.
+Online and browser timelines load author avatars, photos, and video posters as they enter the viewport. Avatars appear beside the author's handle when the terminal has room. `ratatui-image` detects Kitty, Sixel, or iTerm2 graphics where available and uses true-color half-blocks on terminals such as Zed. With `NO_COLOR`, previews use monochrome Braille dots. To enable color and graphics detection for one run, use `env -u NO_COLOR tweetctl`. The JSON-file timeline stays offline.
 
 A playable video can be previewed in its thumbnail area for up to 30 seconds at 10 fps. Click the video or press `v` to start a muted preview. Press `v` again to stop it. Scrolling the video out of view stops the preview. Video decoding uses `ffmpeg` from `PATH`.
 
-Press `i` to toggle photos and video posters. Playable videos keep a play prompt when images are hidden. Press `Shift+V` to toggle video previews and their posters and stop any active playback when hiding them. The timeline header shows both settings for the current session.
+Press `i` to toggle author avatars, photos, and video posters. Playable videos keep a play prompt when images are hidden. Press `Shift+V` to toggle video previews and their posters and stop any active playback when hiding them. The timeline header shows both settings for the current session.
 
 In an online timeline, click a post or use `Tab` / `Shift+Tab` to select it. Click the `[Like]`, `[Bookmark]`, and `[Reply]` buttons under each post, or use `f`, `b`, and `c`. When the current state is known, clicking `[Unlike]` or `[Unbookmark]` reverses it. Use `F` / `B` to remove a like or bookmark explicitly when the state is unknown. OAuth timeline responses may omit your previous like and bookmark state. In the reply editor, click `[Send]` or `[Cancel]`, or press `Enter` or `Esc`. Use `Alt+Enter` for a new line. A failed reply keeps the draft open.
 
@@ -98,7 +98,7 @@ In the source checkout, `just interactive` opens the same timeline with the loca
 
 Open your signed-in X timeline and allow the extension to access `x.com` or `twitter.com`. The extension connects automatically when the terminal is waiting. If X is already open, the extension retries about every 30 seconds. Click **Tweetctl** in an X tab to choose that tab manually. When you scroll to the bottom in the terminal, Tweetctl advances the connected X tab in small steps and appends newly loaded posts. `--max` limits how many posts appear per batch. If X has not loaded more posts yet, scroll down again to retry.
 
-The extension reads post IDs, handles, timestamps, text and media links from the connected tab. The terminal fetches thumbnails from X's image CDN and can play MP4 or HLS links available on X's video CDN. If a post only shows a poster, start the video in the X tab and click **Tweetctl** again so it can look for the stream URL. To update an already loaded extension, run `tweetctl browser-setup` and reload the extension on the browser's extension management page.
+The extension reads post IDs, handles, timestamps, text, author avatar URLs, and media links from the connected tab. The terminal fetches thumbnails from X's image CDN and can play MP4 or HLS links available on X's video CDN. If a post only shows a poster, start the video in the X tab and click **Tweetctl** again so it can look for the stream URL. To update an already loaded extension, run `tweetctl browser-setup` and reload the extension on the browser's extension management page.
 
 The CLI reads `./config.yaml`, then `~/.twitter-cli/config.yaml`, then embedded defaults. The configuration includes fetch counts, display time, ranking weights and retry delays. Last-list indices used by `show` are stored in `~/.twitter-cli/last_results.json` with a one-hour TTL. See [config.yaml](config.yaml).
 

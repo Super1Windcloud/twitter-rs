@@ -33,6 +33,18 @@ function readPosts(origin, path, seenIds, advance) {
       continue;
     }
     seen.add(status[2]);
+    let avatarUrl;
+    const authorPath = `/${status[1].toLowerCase()}`;
+    const avatarSource = /^https:\/\/(?:pbs\.twimg\.com\/profile_images|(?:pbs|abs)\.twimg\.com\/sticky\/default_profile_images)\//;
+    for (const image of article.querySelectorAll('[data-testid="Tweet-User-Avatar"] img')) {
+      const profile = image.closest('a[href]');
+      const path = profile?.pathname.replace(/\/$/, '').toLowerCase();
+      const source = image.currentSrc || image.src;
+      if (profile?.origin === origin && path === authorPath && avatarSource.test(source)) {
+        avatarUrl = source;
+        break;
+      }
+    }
     const images = new Map();
     for (const element of article.querySelectorAll('img[src*="pbs.twimg.com/media/"], [data-testid="tweetPhoto"] img, [data-testid="videoPlayer"] img, video[poster]')) {
       const source = element.poster || element.currentSrc || element.src;
@@ -84,6 +96,7 @@ function readPosts(origin, path, seenIds, advance) {
       handle: status[1],
       text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
       timestamp: time.dateTime,
+      avatarUrl: avatarUrl ?? null,
       images: [...images.values()],
       video,
     });

@@ -267,7 +267,7 @@ fn run(
                             stopped = true;
                         }
                     }
-                    selected_text = selection.paint(frame.buffer_mut(), rendered.text_area);
+                    selected_text = selection.paint(frame.buffer_mut(), &rendered);
                     if let Some(images) = &mut images {
                         images.paint(frame.buffer_mut(), &rendered.images, playback.as_ref());
                     }
@@ -654,7 +654,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     rendered = view::render(frame, "Offline timeline", &mut state, false, None);
-                    selected = selection.paint(frame.buffer_mut(), rendered.text_area);
+                    selected = selection.paint(frame.buffer_mut(), &rendered);
                 })
                 .unwrap();
             (rendered, selected)
