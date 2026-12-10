@@ -18,7 +18,7 @@ use std::{
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{
     error::{Error, Result},
@@ -47,6 +47,8 @@ struct Request {
     host_key: [u8; 32],
     #[serde(default)]
     include_likes: bool,
+    #[serde(default)]
+    include_details: bool,
 }
 
 #[derive(Deserialize)]
@@ -69,7 +71,8 @@ struct Post {
     text: String,
     timestamp: Option<String>,
     avatar_url: Option<String>,
-    likes: Option<ImportedLikes>,
+    likes: Option<ImportedCount>,
+    details: Option<ImportedDetails>,
     #[serde(default)]
     images: Vec<ImportedImage>,
     video: Option<ImportedVideo>,
@@ -77,24 +80,54 @@ struct Post {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImportedLikes {
+struct ImportedCount {
     count: Option<u64>,
     display: Option<String>,
 }
 
-impl ImportedLikes {
-    fn metrics(self) -> Option<Value> {
+impl ImportedCount {
+    fn insert(self, metrics: &mut Map<String, Value>, key: &str) {
         static DISPLAY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"\A\p{Nd}[\p{Nd}.,٫٬'’ ]{0,15}(?:[\p{L}\p{M}.]{1,8})?\+?\z")
-                .expect("like count display regex")
+                .expect("metric display regex")
         });
         if let Some(count) = self.count {
-            return Some(json!({"likes": count}));
+            metrics.insert(key.to_owned(), json!(count));
+        } else if let Some(display) = self.display.filter(|text| DISPLAY.is_match(text)) {
+            metrics.insert(format!("{key}Display"), json!(display));
         }
-        self.display
-            .filter(|text| DISPLAY.is_match(text))
-            .map(|text| json!({"likesDisplay": text}))
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedDetails {
+    name: Option<String>,
+    context: Option<String>,
+    quote: Option<ImportedQuote>,
+    replies: Option<ImportedCount>,
+    reposts: Option<ImportedCount>,
+    views: Option<ImportedCount>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedQuote {
+    id: Option<String>,
+    handle: String,
+    text: String,
+}
+
+fn valid_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 15
+        && handle
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn valid_post_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[derive(Deserialize)]
@@ -164,6 +197,7 @@ impl Inbox {
             inbox_key: [0; 32],
             host_key: [0; 32],
             include_likes: true,
+            include_details: true,
         };
         getrandom::fill(&mut request.inbox_key)
             .and_then(|()| getrandom::fill(&mut request.host_key))
@@ -327,16 +361,7 @@ fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
     let mut seen = HashSet::new();
     let mut timeline = Vec::new();
     for post in posts {
-        if post.id.is_empty()
-            || post.id.len() > 20
-            || !post.id.bytes().all(|byte| byte.is_ascii_digit())
-            || post.handle.is_empty()
-            || post.handle.len() > 15
-            || !post
-                .handle
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        {
+        if !valid_post_id(&post.id) || !valid_handle(&post.handle) {
             return None;
         }
         if seen.insert(post.id.clone()) {
@@ -354,8 +379,33 @@ fn parse_posts(body: &[u8]) -> Option<Vec<Value>> {
             if let Some(avatar) = post.avatar_url {
                 post_data["author"]["profileImageUrl"] = json!(avatar);
             }
-            if let Some(metrics) = post.likes.and_then(ImportedLikes::metrics) {
-                post_data["metrics"] = metrics;
+            let details = post.details.unwrap_or_default();
+            if let Some(name) = details.name.filter(|name| !name.trim().is_empty()) {
+                post_data["author"]["name"] = json!(name);
+            }
+            if let Some(context) = details.context.filter(|context| !context.trim().is_empty()) {
+                post_data["socialContext"] = json!(context);
+            }
+            if let Some(quote) = details.quote.filter(|quote| valid_handle(&quote.handle)) {
+                post_data["quotedTweet"] = json!({
+                    "id": quote.id.filter(|id| valid_post_id(id)),
+                    "author": {"screenName": quote.handle},
+                    "text": quote.text,
+                });
+            }
+            let mut metrics = Map::new();
+            for (key, count) in [
+                ("likes", post.likes),
+                ("replies", details.replies),
+                ("retweets", details.reposts),
+                ("views", details.views),
+            ] {
+                if let Some(count) = count {
+                    count.insert(&mut metrics, key);
+                }
+            }
+            if !metrics.is_empty() {
+                post_data["metrics"] = Value::Object(metrics);
             }
             if !post.images.is_empty() || post.video.is_some() {
                 let mut media: Vec<_> = post.images.into_iter().take(4).map(|image| json!({
@@ -438,12 +488,14 @@ fn connect(
     let lost = "The terminal stopped receiving posts. Run the command again to retry.";
     stream.write_all(&request.host_key).map_err(|_| lost)?;
     let body = if serde_json::from_slice::<OpenConnection>(&first).is_ok_and(|open| open.connect) {
-        let snapshot: &[u8] = if request.include_likes {
-            br#"{"snapshot":true,"includeLikes":true}"#
-        } else {
-            br#"{"snapshot":true}"#
-        };
-        write_frame(output, snapshot).map_err(|_| lost)?;
+        let mut snapshot = json!({"snapshot": true});
+        if request.include_likes {
+            snapshot["includeLikes"] = json!(true);
+        }
+        if request.include_details {
+            snapshot["includeDetails"] = json!(true);
+        }
+        write_frame(output, snapshot.to_string().as_bytes()).map_err(|_| lost)?;
         read_frame(input).map_err(|_| INVALID_SNAPSHOT)?
     } else {
         first
@@ -531,6 +583,9 @@ mod tests {
             {"id":"42","handle":"demo","text":"浏览器 👋\nnext line","timestamp":"2026-12-08T10:30:00.000Z",
                 "avatarUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg",
                 "likes":{"count":1234},
+                "details":{"name":"Demo Name", "context":"Alice reposted", "replies":{"count":0},
+                    "reposts":{"display":"1.2万"}, "views":{"count":9200},
+                    "quote":{"id":"40","handle":"quoted","text":"A quoted post"}},
                 "images":[{"url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}]},
             {"id":"43","handle":"another","text":"second post",
                 "video":{"url":"https://video.twimg.com/tweet_video/demo.mp4",
@@ -552,9 +607,11 @@ mod tests {
             posts,
             vec![json!({
                 "id":"42", "text":"浏览器 👋\nnext line",
-                "author":{"screenName":"demo", "profileImageUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg"},
+                "author":{"screenName":"demo", "name":"Demo Name", "profileImageUrl":"https://pbs.twimg.com/profile_images/123/demo_normal.jpg"},
                 "createdAt":"Tue Dec 08 10:30:00 +0000 2026",
-                "metrics":{"likes":1234},
+                "metrics":{"likes":1234, "replies":0, "retweetsDisplay":"1.2万", "views":9200},
+                "socialContext":"Alice reposted",
+                "quotedTweet":{"id":"40","author":{"screenName":"quoted"},"text":"A quoted post"},
                 "media":[{"type":"photo","url":"https://pbs.twimg.com/media/demo.jpg","width":800,"height":600}],
             })]
         );
@@ -625,13 +682,17 @@ mod tests {
             br#"{"posts":[{"id":"42","handle":"demo","text":"hello"}]}"#,
         )
         .unwrap();
-        for include_likes in [true, false] {
+        for (include_likes, include_details) in [(true, true), (true, false), (false, false)] {
             let inbox = Inbox::start_at(root.path(), None).unwrap();
-            if !include_likes {
+            if !include_details {
                 let path = root.path().join(REQUEST_FILE);
                 let mut descriptor: serde_json::Value =
                     serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-                descriptor.as_object_mut().unwrap().remove("include_likes");
+                let descriptor_fields = descriptor.as_object_mut().unwrap();
+                descriptor_fields.remove("include_details");
+                if !include_likes {
+                    descriptor_fields.remove("include_likes");
+                }
                 fs::write(path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
             }
             output.clear();
@@ -642,6 +703,10 @@ mod tests {
             assert_eq!(
                 snapshot["includeLikes"].as_bool(),
                 include_likes.then_some(true)
+            );
+            assert_eq!(
+                snapshot["includeDetails"].as_bool(),
+                include_details.then_some(true)
             );
             let Update::Posts(posts) = inbox
                 .result

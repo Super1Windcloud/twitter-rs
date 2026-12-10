@@ -216,8 +216,34 @@ impl State {
             {
                 post["author"]["profileImageUrl"] = update["author"]["profileImageUrl"].take();
             }
-            if update["metrics"].is_object() {
-                post["metrics"] = update["metrics"].take();
+            if update["author"]["name"].is_string() {
+                post["author"]["name"] = update["author"]["name"].take();
+            }
+            for field in ["socialContext", "quotedTweet"] {
+                if !update[field].is_null() {
+                    post[field] = update[field].take();
+                }
+            }
+            if let Some(incoming) = update["metrics"].as_object_mut() {
+                if post["metrics"].is_null() {
+                    post["metrics"] = json!({});
+                }
+                if let Some(current) = post["metrics"].as_object_mut() {
+                    for (exact, display) in [
+                        ("likes", "likesDisplay"),
+                        ("replies", "repliesDisplay"),
+                        ("retweets", "retweetsDisplay"),
+                        ("views", "viewsDisplay"),
+                    ] {
+                        if let Some(count) = incoming.remove(exact) {
+                            current.remove(display);
+                            current.insert(exact.to_owned(), count);
+                        } else if let Some(label) = incoming.remove(display) {
+                            current.remove(exact);
+                            current.insert(display.to_owned(), label);
+                        }
+                    }
+                }
             }
             if update["media"]
                 .as_array()

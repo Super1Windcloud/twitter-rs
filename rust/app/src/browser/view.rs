@@ -318,10 +318,10 @@ pub(super) fn render(
                     let buttons = post_buttons(post, index, text_area.width);
                     let mut line = rendered.buttons(text_area, &buttons, actions_enabled);
                     line.push_span("   ");
-                    line.push_span(metrics(post));
+                    line.push_span(metrics(post, false));
                     line
                 }
-                PostRow::Engagement => Line::from(metrics(post)),
+                PostRow::Engagement => Line::from(metrics(post, state.media.is_some())),
                 PostRow::Gap => {
                     visible.push(Line::default());
                     continue;
@@ -536,18 +536,33 @@ pub(super) fn rows(
     } else {
         ""
     };
-    let mut lines = vec![PostRow::Text(Line::from(vec![
-        Span::styled(
-            format!("@{handle}{verified}"),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("   {timestamp}"),
+    let author_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let handle_span = Span::styled(format!("@{handle}{verified}"), author_style);
+    let timestamp_span = Span::styled(
+        format!("   {timestamp}"),
+        Style::default().fg(Color::DarkGray),
+    );
+    let name = one_line(text(author, "name"));
+    let name_span = Span::styled(format!("{name} "), author_style);
+    let mut heading = Line::default();
+    if !name.trim().is_empty()
+        && !name.eq_ignore_ascii_case(&handle)
+        && name_span.width() + handle_span.width() + timestamp_span.width() <= width
+    {
+        heading.push_span(name_span);
+    }
+    heading.push_span(handle_span);
+    heading.push_span(timestamp_span);
+    let mut lines = vec![PostRow::Text(heading)];
+    let context = one_line(text(post, "socialContext"));
+    if !context.trim().is_empty() {
+        lines.push(PostRow::Text(Line::styled(
+            context,
             Style::default().fg(Color::DarkGray),
-        ),
-    ]))];
+        )));
+    }
 
     let body = terminal(text(post, "text")).replace('\t', "    ");
     for line in body.lines() {
@@ -569,7 +584,13 @@ pub(super) fn rows(
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let summary = format!("↪ @{}: {}", one_line(quote_author), one_line(quote_text));
+        let quote_author = one_line(quote_author);
+        let quote_text = one_line(quote_text);
+        let summary = if quote_text.trim().is_empty() {
+            format!("↪ @{quote_author}")
+        } else {
+            format!("↪ @{quote_author}: {quote_text}")
+        };
         lines.extend(
             textwrap::wrap(&summary, width.max(1))
                 .into_iter()
@@ -595,25 +616,22 @@ pub(super) fn rows(
     PostRows { avatar, lines }
 }
 
-fn metrics(post: &Value) -> Span<'static> {
+fn metrics(post: &Value, show_views: bool) -> Span<'static> {
     let metrics = &post["metrics"];
-    let likes = metrics["likes"]
-        .as_u64()
-        .map(|count| count.to_string())
-        .or_else(|| metrics["likesDisplay"].as_str().map(one_line));
     let summary = [
-        ("♥", likes),
-        (
-            "↻",
-            metrics["retweets"].as_u64().map(|count| count.to_string()),
-        ),
-        (
-            "↩",
-            metrics["replies"].as_u64().map(|count| count.to_string()),
-        ),
+        ("♥", "likes", "likesDisplay"),
+        ("↻", "retweets", "retweetsDisplay"),
+        ("↩", "replies", "repliesDisplay"),
     ]
     .into_iter()
-    .filter_map(|(symbol, count)| count.map(|count| format!("{symbol} {count}")))
+    .chain(show_views.then_some(("Views", "views", "viewsDisplay")))
+    .filter_map(|(symbol, key, display)| {
+        let count = metrics[key]
+            .as_u64()
+            .map(|count| count.to_string())
+            .or_else(|| metrics[display].as_str().map(one_line))?;
+        Some(format!("{symbol} {count}"))
+    })
     .collect::<Vec<_>>()
     .join("   ");
     Span::styled(summary, Style::default().fg(Color::Gray))
@@ -632,13 +650,15 @@ mod tests {
     use crate::browser::state::{Action, Load};
 
     #[test]
-    fn browser_timeline_renders_avatars_and_only_known_like_counts() {
+    fn browser_timeline_renders_post_context_and_only_known_counts() {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let mut state = State::new(TimeStyle::Relative);
         state.media = Some(Default::default());
         let avatar = "https://pbs.twimg.com/profile_images/123/demo_normal.jpg";
         state.append_browser_posts(vec![
-            json!({"id":"1", "author":{"screenName":"demo", "profileImageUrl":avatar}, "metrics":{"likes":1234}}),
+            json!({"id":"1", "author":{"screenName":"demo", "name":"Demo Name", "profileImageUrl":avatar},
+                "metrics":{"likes":1234, "replies":2, "retweetsDisplay":"3.4K", "views":8500},
+                "socialContext":"Alice reposted", "quotedTweet":{"author":{"screenName":"quote"},"text":"Original post"}}),
             json!({"id":"2", "metrics":{"likesDisplay":"1.2万"}}),
             json!({"id":"3", "metrics":{"likes":0}}),
             json!({"id":"4"}),
@@ -649,12 +669,25 @@ mod tests {
             .unwrap();
         let content = terminal.backend().to_string();
         assert_eq!(rendered.images[0].poster.as_deref(), Some(avatar));
-        assert!(content.contains("@demo"));
+        assert!(content.contains("Demo Name @demo"));
+        assert!(content.contains("Alice reposted"));
+        assert!(content.contains("↪ @quote: Original post"));
         assert!(content.contains("♥ 1234"));
+        assert!(content.contains("↻ 3.4K   ↩ 2   Views 8500"));
         assert!(content.contains("♥ 1.2万"));
         assert_eq!(content.matches("♥ 0").count(), 1);
         assert!(!content.contains("↻ 0"));
         assert!(!content.contains("↩ 0"));
+
+        let mut narrow = Terminal::new(TestBackend::new(20, 24)).unwrap();
+        narrow
+            .draw(|frame| {
+                render(frame, "Browser timeline", &mut state, false, None);
+            })
+            .unwrap();
+        let narrow_content = narrow.backend().to_string();
+        assert!(narrow_content.contains("@demo"));
+        assert!(!narrow_content.contains("Demo Name"));
     }
 
     #[test]

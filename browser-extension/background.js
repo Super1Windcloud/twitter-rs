@@ -14,17 +14,57 @@ function readPosts(origin, path, seenIds, advance) {
   const seen = new Set(seenIds);
   const posts = [];
   const tweet = 'article[data-testid="tweet"]';
-  const quote = '[data-testid="quoteTweet"]';
-  const inPost = (element, article) => element.closest(tweet) === article && !element.closest(quote);
+  const authorRow = '[data-testid="User-Name"]';
+  const tweetText = '[data-testid="tweetText"]';
+  const statusPath = /^\/([a-zA-Z0-9_]{1,15})\/status\/([0-9]{1,20})\/?$/;
+  const profilePath = /^\/([a-zA-Z0-9_]{1,15})\/?$/;
+  const clip = (value, length) => [...value].slice(0, length).join('');
+  const inPost = (element, article, quote) => element.closest(tweet) === article && !quote?.contains(element);
+  const postElement = (article, selector, quote) => [...article.querySelectorAll(selector)]
+    .find(element => inPost(element, article, quote));
+  const postLink = (link) => link?.origin === origin ? statusPath.exec(link.pathname) : null;
+  const profileHandle = (link) => link?.origin === origin ? profilePath.exec(link.pathname)?.[1] : null;
+  const authorName = (row, handle) => {
+    const links = row?.querySelectorAll('a[href]') ?? [];
+    const username = handle.toLowerCase();
+    for (const link of links) {
+      const name = link.innerText.trim();
+      if (profileHandle(link)?.toLowerCase() === username && name && name.toLowerCase() !== `@${username}`) {
+        return clip(name, 120);
+      }
+    }
+    return null;
+  };
+  const quoteCard = (article) => {
+    const explicit = [...article.querySelectorAll('[data-testid="quoteTweet"], article[data-testid="tweet"]')]
+      .find(card => card.matches(tweet) || card.querySelector(authorRow));
+    if (explicit) return explicit;
+    const header = article.querySelector(authorRow);
+    return [...article.querySelectorAll('[role="link"]')]
+      .find(card => card.tagName !== 'A' && !card.contains(header) && card.querySelector(authorRow));
+  };
+  const readQuote = (card) => {
+    if (!card) return null;
+    const row = card.querySelector(authorRow);
+    const links = [...card.querySelectorAll('a[href]')];
+    const timestamp = card.querySelector('time[datetime]');
+    const timeStatus = postLink(timestamp?.closest('a[href]'));
+    const handle = timeStatus?.[1]
+      ?? [...(row?.querySelectorAll('a[href]') ?? [])].map(profileHandle).find(Boolean);
+    if (!handle) return null;
+    const status = timeStatus ?? links.map(postLink).find(match => match?.[1].toLowerCase() === handle.toLowerCase());
+    const body = card.querySelector(tweetText) ?? [...card.querySelectorAll('div[lang][dir]')].find(element => !row?.contains(element));
+    return {id: status?.[2] ?? null, handle, text: clip(body?.innerText.trim() ?? '', 400)};
+  };
   const avatarContainer = '[data-testid^="UserAvatar-Container-"]';
   const avatarScope = `:is([data-testid="Tweet-User-Avatar"], ${avatarContainer})`;
   const avatarElements = `${avatarScope}[style*="background-image"], ${avatarScope} :is(img, [style*="background-image"])`;
   const avatarSource = /^https:\/\/(?:pbs\.twimg\.com\/profile_images|(?:pbs|abs)\.twimg\.com\/sticky\/default_profile_images)\//;
-  const readAvatar = (article, handle) => {
+  const readAvatar = (article, handle, quote) => {
     const ownerId = `useravatar-container-${handle.toLowerCase()}`;
     const authorPath = new RegExp(`^/${handle}(?:/photo)?/?$`, 'i');
     for (const element of article.querySelectorAll(avatarElements)) {
-      if (!inPost(element, article)) {
+      if (!inPost(element, article, quote)) {
         continue;
       }
       const profile = element.closest('a[href]');
@@ -49,9 +89,7 @@ function readPosts(origin, path, seenIds, advance) {
     const count = Number(value.replace(/\D/g, ''));
     return Number.isSafeInteger(count) ? count : null;
   };
-  const readLikes = (article) => {
-    const button = [...article.querySelectorAll('[data-testid="like"], [data-testid="unlike"]')]
-      .find(element => inPost(element, article));
+  const readCount = (button) => {
     if (!button) {
       return null;
     }
@@ -86,19 +124,18 @@ function readPosts(origin, path, seenIds, advance) {
     if (article.parentElement?.closest(tweet)) {
       continue;
     }
-    const time = [...article.querySelectorAll('time[datetime]')].find(element => inPost(element, article));
-    const link = time?.closest('a[href]');
-    if (!link) {
-      continue;
-    }
-    const url = new URL(link.href);
-    const status = /^\/([a-zA-Z0-9_]{1,15})\/status\/([0-9]{1,20})\/?$/.exec(url.pathname);
-    if (url.origin !== origin || !status || seen.has(status[2])) {
+    const quote = quoteCard(article);
+    const time = postElement(article, 'time[datetime]', quote);
+    const status = postLink(time?.closest('a[href]'));
+    if (!status || seen.has(status[2])) {
       continue;
     }
     seen.add(status[2]);
     const images = new Map();
     for (const element of article.querySelectorAll('img[src*="pbs.twimg.com/media/"], [data-testid="tweetPhoto"] img, [data-testid="videoPlayer"] img, video[poster]')) {
+      if (!inPost(element, article, quote)) {
+        continue;
+      }
       const source = element.poster || element.currentSrc || element.src;
       if (!source?.startsWith('https://pbs.twimg.com/')) {
         continue;
@@ -116,7 +153,7 @@ function readPosts(origin, path, seenIds, advance) {
         break;
       }
     }
-    const player = article.querySelector('video');
+    const player = postElement(article, 'video', quote);
     const poster = [...images.values()].find(image => /\/(ext_tw_video_thumb|tweet_video_thumb|amplify_video_thumb)\//.test(image.url))
       ?? [...images.values()].find(image => image.url === player?.poster);
     let source = playableUrl(player?.currentSrc) ?? playableUrl(player?.src)
@@ -143,13 +180,22 @@ function readPosts(origin, path, seenIds, advance) {
         images.delete(new URL(poster.url).pathname);
       }
     }
+    const context = postElement(article, '[data-testid="socialContext"], [data-testid="replyingTo"]', quote);
     posts.push({
       id: status[2],
       handle: status[1],
-      text: article.querySelector('[data-testid="tweetText"]')?.innerText ?? '',
+      text: postElement(article, tweetText, quote)?.innerText ?? '',
       timestamp: time.dateTime,
-      avatarUrl: readAvatar(article, status[1]),
-      likes: readLikes(article),
+      avatarUrl: readAvatar(article, status[1], quote),
+      likes: readCount(postElement(article, '[data-testid="like"], [data-testid="unlike"]', quote)),
+      details: {
+        name: authorName(postElement(article, authorRow, quote), status[1]),
+        context: clip(context?.innerText.trim() ?? '', 240) || null,
+        quote: readQuote(quote),
+        replies: readCount(postElement(article, '[data-testid="reply"]', quote)),
+        reposts: readCount(postElement(article, '[data-testid="retweet"], [data-testid="unretweet"]', quote)),
+        views: readCount(postElement(article, '[data-testid="impressions"], a[href*="/status/"][href$="/analytics"]', quote)),
+      },
       images: [...images.values()],
       video,
     });
@@ -218,7 +264,11 @@ function disconnect(session) {
 
 function sendPage(session, posts) {
   if (connection === session) {
-    const payload = session.includeLikes ? posts : posts.map(({likes, ...post}) => post);
+    const payload = session.includeLikes && session.includeDetails ? posts : posts.map(({likes, details, ...post}) => ({
+      ...post,
+      ...(session.includeLikes ? {likes} : {}),
+      ...(session.includeDetails ? {details} : {}),
+    }));
     session.port.postMessage({posts: payload});
     session.seenIds = session.seenIds.concat(posts.map(post => post.id)).slice(-500);
   }
@@ -266,6 +316,7 @@ async function connectTab(tab, manual = false) {
         if (message.snapshot && !requestedSnapshot) {
           requestedSnapshot = true;
           session.includeLikes = message.includeLikes === true;
+          session.includeDetails = message.includeDetails === true;
           const posts = await readInitialPage(session);
           if (!posts.length) {
             throw new Error('No posts found. Wait for your X timeline to load and try again.');
