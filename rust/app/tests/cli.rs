@@ -228,6 +228,79 @@ fn human_feed_keeps_fields_on_stderr_and_cleans_control_characters() {
 }
 
 #[test]
+fn offline_timeline_preserves_paragraphs_and_opens_only_the_cached_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = json!([
+        {"id":"51", "author":{"screenName":"demo", "name":"Demo Name"},
+         "text":"第一段\n\n第二段", "metrics":{"likes":0,"views":null},
+         "inReplyToStatusId":"20", "inReplyToScreenName":"parent", "possiblySensitive":true,
+         "quotedTweet":{"id":"29", "author":{"screenName":"quoted"}, "text":"Quoted text"},
+         "media":[{"type":"video", "url":"https://video.twimg.com/demo.mp4", "durationMs":65000, "altText":"Example caption"}]},
+        {"id":"52", "text":"Outside the requested page"}
+    ]);
+    fs::write(dir.path().join("input.json"), input.to_string()).unwrap();
+    let feed = tweetctl(dir.path())
+        .env("OUTPUT", "rich")
+        .args([
+            "feed",
+            "--input",
+            "input.json",
+            "--max",
+            "1",
+            "--full-text",
+            "--output",
+            "export.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(feed.status.success());
+    let listing = String::from_utf8(feed.stderr).unwrap();
+    assert!(listing.contains("Demo Name @demo"));
+    assert!(listing.contains("第一段\n\n第二段"));
+    assert!(listing.contains("♥ 0"));
+    assert!(!listing.contains("👁 0"));
+    assert!(!listing.contains("Outside the requested page"));
+    assert!(listing.contains("https://x.com/parent/status/20"));
+    assert!(listing.contains("https://x.com/quoted/status/29"));
+    assert!(listing.contains("Sensitive content"));
+
+    let raw = fs::read_to_string(dir.path().join("export.json")).unwrap();
+    let export: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(export.as_array().unwrap().len(), 1);
+    assert_eq!(export[0]["metrics"]["views"], 0);
+    assert!(export[0].get("_missingMetrics").is_none());
+
+    let detail = tweetctl(dir.path())
+        .env("OUTPUT", "rich")
+        .args(["show", "1"])
+        .output()
+        .unwrap();
+    assert!(detail.status.success());
+    let detail = String::from_utf8(detail.stderr).unwrap();
+    assert!(detail.contains("第一段\n\n第二段"));
+    assert!(detail.contains("1:05"));
+    assert!(detail.contains("Example caption"));
+    let json_detail = tweetctl(dir.path())
+        .args(["show", "1", "--json"])
+        .output()
+        .unwrap();
+    let envelope: Value = serde_json::from_slice(&json_detail.stdout).unwrap();
+    assert_eq!(envelope["data"][0]["id"], "51");
+    assert!(envelope["data"][0].get("_missingMetrics").is_none());
+
+    let indexed = tweetctl(dir.path())
+        .args(["like", "--index", "1", "--json"])
+        .output()
+        .unwrap();
+    let error: Value = serde_json::from_slice(&indexed.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "not_authenticated");
+    assert_eq!(error["error"]["details"]["id"], "51");
+    let absent = tweetctl(dir.path()).args(["show", "2"]).output().unwrap();
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("out of range"));
+}
+
+#[test]
 fn doctor_recognizes_explicit_web_credentials_without_printing_them() {
     let dir = tempfile::tempdir().unwrap();
     let result = tweetctl(dir.path())

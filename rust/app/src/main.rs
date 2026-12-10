@@ -159,6 +159,11 @@ enum Embed<'a> {
     Quote(&'a str),
 }
 
+enum TimelinePage {
+    Remote(Option<String>),
+    Offline,
+}
+
 impl App {
     fn client(&self) -> Result<XClient<'_>> {
         XClient::new(&self.config.rate_limit)
@@ -188,21 +193,18 @@ impl App {
                 } else {
                     "📱 Twitter"
                 };
-                let (posts, next) = if let Some(path) = args.input_file {
-                    (
-                        local::load_tweets_from_json(&path).map_err(Error::api)?,
-                        None,
-                    )
-                } else {
-                    let options = feed::Options {
-                        following,
-                        count: self.count(args.timeline.max_count)?,
-                        include_promoted: args.include_promoted,
-                    };
-                    feed::Reader::connect(&self.config.rate_limit, options)?
-                        .batch(args.cursor.as_deref())?
+                if let Some(path) = args.input_file {
+                    let posts = local::load_tweets_from_json(&path).map_err(Error::api)?;
+                    return self.timeline(posts, TimelinePage::Offline, &args.timeline, title);
+                }
+                let options = feed::Options {
+                    following,
+                    count: self.count(args.timeline.max_count)?,
+                    include_promoted: args.include_promoted,
                 };
-                self.timeline(posts, next, &args.timeline, title)
+                let (posts, next) = feed::Reader::connect(&self.config.rate_limit, options)?
+                    .batch(args.cursor.as_deref())?;
+                self.timeline(posts, TimelinePage::Remote(next), &args.timeline, title)
             }
             Command::Bookmarks(args) => match args.section {
                 None => self.bookmarks(&args.timeline, args.cursor.as_deref()),
@@ -261,7 +263,12 @@ impl App {
                     output: args.output,
                     ..TimelineArgs::default()
                 };
-                self.timeline(posts, next, &timeline, &format!("📋 List {}", args.list_id))
+                self.timeline(
+                    posts,
+                    TimelinePage::Remote(next),
+                    &timeline,
+                    &format!("📋 List {}", args.list_id),
+                )
             }
             Command::Tweet(args) => {
                 let id = normalized(&args.tweet_id)?;
@@ -274,18 +281,18 @@ impl App {
                 )
             }
             Command::Show(args) => {
-                let index =
-                    usize::try_from(args.index).map_err(|_| Error::usage("Index is too large."))?;
-                let (id, size) = local::resolve_cached_tweet(index);
-                let id = id.ok_or_else(|| {
-                    if size == 0 {
-                        Error::usage("No cached results found. Run `tweetctl feed`, `tweetctl search`, `tweetctl bookmarks`, or another list command first.")
-                    } else {
-                        Error::usage(format!("Index {index} is out of range (cache has {size} tweets)."))
-                    }
-                })?;
+                let cached = cached_tweet(args.index)?;
+                if let Some(post) = cached.offline_post {
+                    return self.render_thread(
+                        vec![post],
+                        None,
+                        true,
+                        args.full_text,
+                        args.output_file.as_deref(),
+                    );
+                }
                 self.thread(
-                    &id,
+                    &cached.id,
                     args.max_count,
                     None,
                     args.full_text,
@@ -341,17 +348,17 @@ impl App {
             Command::Quote(args) => {
                 self.create(&args.text, Embed::Quote(&args.tweet_id), &args.media)
             }
-            Command::Like(args) => self.action(Action::Like, "liking_tweet", &args.tweet_id),
-            Command::Unlike(args) => self.action(Action::Unlike, "unliking_tweet", &args.tweet_id),
-            Command::Retweet(args) => self.action(Action::Repost, "retweeting", &args.tweet_id),
+            Command::Like(args) => self.action_from_args(Action::Like, "liking_tweet", args),
+            Command::Unlike(args) => self.action_from_args(Action::Unlike, "unliking_tweet", args),
+            Command::Retweet(args) => self.action_from_args(Action::Repost, "retweeting", args),
             Command::Unretweet(args) => {
-                self.action(Action::Unrepost, "undoing_retweet", &args.tweet_id)
+                self.action_from_args(Action::Unrepost, "undoing_retweet", args)
             }
             Command::Favorite(args) | Command::Bookmark(args) => {
-                self.action(Action::Bookmark, "bookmarking_tweet", &args.tweet_id)
+                self.action_from_args(Action::Bookmark, "bookmarking_tweet", args)
             }
             Command::Unfavorite(args) | Command::Unbookmark(args) => {
-                self.action(Action::Unbookmark, "removing_bookmark", &args.tweet_id)
+                self.action_from_args(Action::Unbookmark, "removing_bookmark", args)
             }
             Command::Delete(args) => self.action(Action::Delete, "deleting_tweet", &args.tweet_id),
             Command::Follow(args) => self.follow(&args.screen_name, true),
@@ -438,20 +445,29 @@ impl App {
     fn timeline(
         &self,
         mut posts: Vec<Value>,
-        next: Option<String>,
+        page: TimelinePage,
         options: &TimelineArgs,
         title: &str,
     ) -> Result<()> {
         if options.do_filter {
             posts = local::filter_tweets(posts, &self.config.filter);
         }
+        let (next, cache_content) = match page {
+            TimelinePage::Remote(next) => (next, local::CacheContent::IndexOnly),
+            TimelinePage::Offline => {
+                if let Some(max) = options.max_count {
+                    posts.truncate(self.count(Some(max))?);
+                }
+                (None, local::CacheContent::OfflinePosts)
+            }
+        };
         if let Some(path) = &options.output_file {
             Mode::Json.save(path, &json!(posts))?;
         }
         if self.compact {
             return output::compact(&posts);
         }
-        local::save_tweet_cache(&posts);
+        local::save_tweet_cache(&posts, cache_content);
         self.display_posts(posts, next, title, options.full_text, true)
     }
 
@@ -464,7 +480,8 @@ impl App {
         hint: bool,
     ) -> Result<()> {
         if self.mode == Mode::Human {
-            output::table_posts(&posts, title, full, self.time, hint)
+            output::table_posts(&posts, title, full, self.time, hint)?;
+            output::continuation(next.as_deref(), None)
         } else {
             self.mode.success(Value::Array(posts), next)
         }
@@ -486,7 +503,7 @@ impl App {
                 &[],
             )?
         };
-        self.timeline(posts, next, options, "🔖 Bookmarks")
+        self.timeline(posts, TimelinePage::Remote(next), options, "🔖 Bookmarks")
     }
 
     fn bookmark_folder(
@@ -541,7 +558,12 @@ impl App {
         if let Some(date) = since {
             posts = local::filter_since(posts, date).map_err(Error::input)?;
         }
-        self.timeline(posts, None, options, "📂 Bookmark folder")
+        self.timeline(
+            posts,
+            TimelinePage::Remote(None),
+            options,
+            "📂 Bookmark folder",
+        )
     }
 
     fn user_timeline(
@@ -562,7 +584,7 @@ impl App {
             },
             &[],
         )?;
-        self.timeline(posts, None, options, title)
+        self.timeline(posts, TimelinePage::Remote(None), options, title)
     }
 
     fn user_list(&self, args: &args::UserListArgs, collection: &str) -> Result<()> {
@@ -632,14 +654,20 @@ impl App {
         } else {
             "tweets/search/recent"
         };
-        let (posts, _) = self.client()?.posts(
+        let (posts, next) = self.client()?.posts(
             PageRequest {
                 min: 10,
+                cursor: args.cursor.as_deref(),
                 ..PageRequest::new(path, count)
             },
             &params,
         )?;
-        self.timeline(posts, None, &args.timeline, "🔍 Search results")
+        self.timeline(
+            posts,
+            TimelinePage::Remote(next),
+            &args.timeline,
+            "🔍 Search results",
+        )
     }
 
     fn thread(
@@ -656,6 +684,22 @@ impl App {
         } else {
             self.client()?.thread(id, count, cursor)?
         };
+        let focused = cursor.is_none();
+        if self.mode == Mode::Human && !self.compact {
+            self.render_thread(posts, None, focused, full, destination)?;
+            return output::continuation(next.as_deref(), Some(&format!("tweetctl tweet {id}")));
+        }
+        self.render_thread(posts, next, focused, full, destination)
+    }
+
+    fn render_thread(
+        &self,
+        posts: Vec<Value>,
+        next: Option<String>,
+        focused: bool,
+        full: bool,
+        destination: Option<&Path>,
+    ) -> Result<()> {
         if let Some(path) = destination {
             Mode::Json.save(path, &json!(posts))?;
         }
@@ -663,7 +707,7 @@ impl App {
             return output::compact(&posts);
         }
         if self.mode == Mode::Human {
-            return output::thread(&posts, cursor.is_none(), full, self.time);
+            return output::thread(&posts, focused, full, self.time);
         }
         self.display_posts(posts, next, "🐦 Tweet and replies", full, false)
     }
@@ -774,6 +818,22 @@ impl App {
         )
     }
 
+    fn action_from_args(
+        &self,
+        operation: Action,
+        action: &str,
+        args: args::ActionArgs,
+    ) -> Result<()> {
+        if let Some(index) = args.index {
+            let cached = cached_tweet(index)?;
+            self.action(operation, action, &cached.id)
+        } else if let Some(id) = args.tweet_id {
+            self.action(operation, action, &id)
+        } else {
+            Err(Error::usage("Provide a post ID or URL, or use --index."))
+        }
+    }
+
     fn follow(&self, raw: &str, follow: bool) -> Result<()> {
         let name = raw.trim_start_matches('@');
         let action = if follow { "follow" } else { "unfollow" };
@@ -853,6 +913,18 @@ fn normalized(raw: &str) -> Result<String> {
     let id = local::normalize_tweet_id(raw).map_err(Error::input)?;
     numeric_id(&id, "tweet ID")?;
     Ok(id)
+}
+
+fn cached_tweet(index: u64) -> Result<local::CachedTweet> {
+    let index = usize::try_from(index).map_err(|_| Error::usage("Index is too large."))?;
+    let (tweet, size) = local::resolve_cached_tweet(index);
+    tweet.ok_or_else(|| {
+        if size == 0 {
+            Error::usage("No cached results found. Run `tweetctl feed`, `tweetctl search`, `tweetctl bookmarks`, or another list command first.")
+        } else {
+            Error::usage(format!("Index {index} is out of range (cache has {size} tweets)."))
+        }
+    })
 }
 
 fn agent_user(mut user: Value) -> Value {

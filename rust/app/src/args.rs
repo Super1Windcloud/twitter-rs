@@ -331,6 +331,10 @@ pub(crate) struct SearchArgs {
     #[arg(long, value_name = "INTEGER", allow_negative_numbers = true)]
     pub min_retweets: Option<u64>,
 
+    /// Pagination cursor to continue the same search.
+    #[arg(long)]
+    pub cursor: Option<String>,
+
     #[command(flatten)]
     pub timeline: TimelineArgs,
 }
@@ -545,7 +549,13 @@ pub(crate) struct DeleteArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ActionArgs {
-    pub tweet_id: String,
+    /// Post ID or URL.
+    #[arg(required_unless_present = "index")]
+    pub tweet_id: Option<String>,
+
+    /// Use the numbered entry from the most recent timeline results.
+    #[arg(long, conflicts_with = "tweet_id", value_parser = value_parser!(u64).range(1..))]
+    pub index: Option<u64>,
 
     #[command(flatten)]
     pub output: OutputArgs,

@@ -11,12 +11,14 @@ use regex::Regex;
 use serde_json::Value;
 
 pub(crate) use self::cache::{
-    cache_directory, resolve_cached_tweet, save_tweet_cache, write_owner_only,
+    CacheContent, CachedTweet, cache_directory, resolve_cached_tweet, save_tweet_cache,
+    write_owner_only,
 };
 pub(crate) use self::search::{SearchOptions, build_search_query, parse_search_date};
 pub(crate) use self::time::{TimeStyle, format_iso8601, format_local_time, format_time};
 pub(crate) use self::tweet::{
-    filter_since, filter_tweets, load_tweets_from_json, normalize_tweet_id,
+    MISSING_METRICS, filter_since, filter_tweets, load_tweets_from_json, normalize_tweet_id,
+    record_missing_metrics,
 };
 
 #[derive(Debug, Default)]

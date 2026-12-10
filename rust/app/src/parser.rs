@@ -298,6 +298,17 @@ fn parse_tweet_at_depth(result: &Value, depth: usize, view: TweetView) -> Option
         "isPromoted": false,
         "possiblySensitive": truthy(&legacy["possibly_sensitive"]) || truthy(&legacy["possiblySensitive"]),
     });
+    crate::local::record_missing_metrics(
+        &mut result,
+        [
+            ("likes", integer(&legacy["favorite_count"]).is_some()),
+            ("retweets", integer(&legacy["retweet_count"]).is_some()),
+            ("replies", integer(&legacy["reply_count"]).is_some()),
+            ("quotes", integer(&legacy["quote_count"]).is_some()),
+            ("views", integer(&actual["views"]["count"]).is_some()),
+            ("bookmarks", integer(&legacy["bookmark_count"]).is_some()),
+        ],
+    );
     if matches!(view, TweetView::Browser) {
         for (wire, field) in [("favorited", "liked"), ("bookmarked", "bookmarked")] {
             if let Some(active) = legacy[wire].as_bool() {
@@ -806,6 +817,21 @@ fn v2_post(post: &Value, includes: &V2Includes<'_>) -> Option<Value> {
         "isPromoted": false,
         "possiblySensitive": actual["possibly_sensitive"] == true,
     });
+    crate::local::record_missing_metrics(
+        &mut output,
+        [
+            ("likes", integer(&metrics["like_count"]).is_some()),
+            (
+                "retweets",
+                integer(&metrics["repost_count"]).is_some()
+                    || integer(&metrics["retweet_count"]).is_some(),
+            ),
+            ("replies", integer(&metrics["reply_count"]).is_some()),
+            ("quotes", integer(&metrics["quote_count"]).is_some()),
+            ("views", integer(&metrics["impression_count"]).is_some()),
+            ("bookmarks", integer(&metrics["bookmark_count"]).is_some()),
+        ],
+    );
     for (key, value) in [
         ("conversationId", nonempty(&actual["conversation_id"])),
         ("inReplyToStatusId", v2_reference(actual, "replied_to")),

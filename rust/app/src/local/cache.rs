@@ -52,13 +52,19 @@ fn create_cache_directory(directory: &Path) -> io::Result<()> {
     builder.create(directory)
 }
 
-pub(crate) fn save_tweet_cache(tweets: &[Value]) {
+#[derive(Clone, Copy)]
+pub(crate) enum CacheContent {
+    IndexOnly,
+    OfflinePosts,
+}
+
+pub(crate) fn save_tweet_cache(tweets: &[Value], content: CacheContent) {
     if let Some(directory) = cache_directory() {
-        let _ = save_at(&directory.join(CACHE_NAME), tweets, unix_time());
+        let _ = save_at(&directory.join(CACHE_NAME), tweets, unix_time(), content);
     }
 }
 
-fn save_at(path: &Path, tweets: &[Value], now: f64) -> io::Result<()> {
+fn save_at(path: &Path, tweets: &[Value], now: f64, content: CacheContent) -> io::Result<()> {
     let entries: Vec<Value> = tweets
         .iter()
         .enumerate()
@@ -71,20 +77,30 @@ fn save_at(path: &Path, tweets: &[Value], now: f64) -> io::Result<()> {
                 .take(80)
                 .collect();
             let author = tweet["author"]["screenName"].as_str().unwrap_or_default();
-            Some(json!({"index": index + 1, "id": id, "author": author, "text": text}))
+            let mut entry = json!({"index": index + 1, "id": id, "author": author, "text": text});
+            if matches!(content, CacheContent::OfflinePosts) {
+                entry["post"] = tweet.clone();
+            }
+            Some(entry)
         })
         .collect();
     let bytes = serde_json::to_vec_pretty(&json!({"created_at": now, "tweets": entries}))?;
     write_owner_only(path, &bytes)
 }
 
-pub(crate) fn resolve_cached_tweet(index: usize) -> (Option<String>, usize) {
+#[derive(Debug, PartialEq)]
+pub(crate) struct CachedTweet {
+    pub id: String,
+    pub offline_post: Option<Value>,
+}
+
+pub(crate) fn resolve_cached_tweet(index: usize) -> (Option<CachedTweet>, usize) {
     cache_directory().map_or((None, 0), |directory| {
         resolve_at(&directory.join(CACHE_NAME), index, unix_time())
     })
 }
 
-fn resolve_at(path: &Path, index: usize, now: f64) -> (Option<String>, usize) {
+fn resolve_at(path: &Path, index: usize, now: f64) -> (Option<CachedTweet>, usize) {
     let Ok(raw) = fs::read(path) else {
         return (None, 0);
     };
@@ -97,15 +113,21 @@ fn resolve_at(path: &Path, index: usize, now: f64) -> (Option<String>, usize) {
     let Some(entries) = payload["tweets"].as_array() else {
         return (None, 0);
     };
+    let size = entries.iter().filter(|entry| entry.is_object()).count();
     let entry = entries
         .iter()
         .find(|entry| entry["index"].as_u64() == Some(index as u64));
-    let id = entry.and_then(|entry| match &entry["id"] {
-        Value::Null => None,
-        Value::String(text) => Some(text.clone()),
-        value => Some(value.to_string()),
+    let tweet = entry.and_then(|entry| {
+        let id = match &entry["id"] {
+            Value::Null => return None,
+            Value::String(text) => text.clone(),
+            value => value.to_string(),
+        };
+        let post = &entry["post"];
+        let offline_post = (post["id"].as_str() == Some(id.as_str())).then(|| post.clone());
+        Some(CachedTweet { id, offline_post })
     });
-    (id, entries.iter().filter(|entry| entry.is_object()).count())
+    (tweet, size)
 }
 
 fn unix_time() -> f64 {
@@ -120,7 +142,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{CACHE_TTL, resolve_at, save_at};
+    use super::{CACHE_TTL, CacheContent, CachedTweet, resolve_at, save_at};
 
     #[test]
     fn cache_preserves_index_gaps_and_expires_after_one_hour() {
@@ -132,14 +154,17 @@ mod tests {
             json!({"id": "300", "text": "鳥".repeat(90)}),
         ];
         let now = 1_000_000.0;
-        save_at(&cache, &tweets, now).expect("cache written");
+        save_at(&cache, &tweets, now, CacheContent::IndexOnly).expect("cache written");
 
-        assert_eq!(resolve_at(&cache, 1, now), (Some("100".into()), 2));
+        let cached = |id: &str| {
+            Some(CachedTweet {
+                id: id.into(),
+                offline_post: None,
+            })
+        };
+        assert_eq!(resolve_at(&cache, 1, now), (cached("100"), 2));
         assert_eq!(resolve_at(&cache, 2, now), (None, 2));
-        assert_eq!(
-            resolve_at(&cache, 3, now + CACHE_TTL),
-            (Some("300".into()), 2)
-        );
+        assert_eq!(resolve_at(&cache, 3, now + CACHE_TTL), (cached("300"), 2));
         assert_eq!(resolve_at(&cache, 3, now + CACHE_TTL + 1.0), (None, 0));
         let payload: serde_json::Value =
             serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
@@ -160,7 +185,13 @@ mod tests {
         let other = temporary.path().join("other");
         fs::write(&other, "keep this").unwrap();
         symlink(&other, &cache).unwrap();
-        save_at(&cache, &[json!({"id": "100"})], 1_000_000.0).unwrap();
+        save_at(
+            &cache,
+            &[json!({"id": "100"})],
+            1_000_000.0,
+            CacheContent::IndexOnly,
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(other).unwrap(), "keep this");
         assert_eq!(
             cache.metadata().unwrap().permissions().mode() & 0o777,

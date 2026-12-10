@@ -14,6 +14,7 @@ The shipped interface is the standalone `tweetctl` process. Its compatibility co
 
 - The online timeline opens web sign-in automatically when no credentials are configured. Web sign-in saves the session to `~/.twitter-cli/web-session.json`. The legacy web credential environment variables take precedence over this file.
 - Running `tweetctl` without a subcommand opens the interactive home timeline. Use `tweetctl feed` for one-shot or scripted output.
+- Human-readable lists wrap to the terminal width and show available counts and pagination cursors. `feed --input` honors an explicit `--max`, and `show` reads imported posts from the local cache. Use `--index` with like, repost, and bookmark commands to target a numbered entry in the last list.
 - The native client uses OAuth 2.0 via `TWITTER_API_TOKEN` for the documented X API routes. Explicit web credentials support the personalized feed, Explore News, bookmarks and folders, list timelines, tweet details, and articles when the OAuth token is unset. [X authentication](https://docs.x.com/fundamentals/authentication/overview)
 - The interactive timeline offers clickable controls and keyboard shortcuts for likes, bookmarks, and text replies with the account used to load the timeline. Like and bookmark viewer state from web responses is used by the interactive view.
 - Drag with the mouse to select text in the interactive timeline. `Ctrl+Y` copies the selection through the macOS clipboard or an OSC 52 capable terminal on other platforms.

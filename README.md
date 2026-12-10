@@ -54,9 +54,13 @@ tweetctl completion zsh
 tweetctl doctor
 ```
 
-`unlike`, `unbookmark`, `unretweet`, and `unfollow` undo their corresponding actions. `favorite`/`unfavorite` are bookmark aliases and `favorites` lists bookmarks. `delete --yes` is available for scripted use. Structured timeline responses expose an available continuation as `pagination.nextCursor`. Pass it to the same command with `--cursor`. Cursors depend on the selected endpoint and credential mode.
+`unlike`, `unbookmark`, `unretweet`, and `unfollow` undo their corresponding actions. `favorite`/`unfavorite` are bookmark aliases and `favorites` lists bookmarks. `delete --yes` is available for scripted use. To act on a numbered result, use an explicit index such as `tweetctl like --index 2` or `tweetctl bookmark --index 2`. The index refers to the most recent cached list.
 
-`--json` and `--yaml` take precedence over `OUTPUT=json|yaml|rich|auto`. Terminal output is human-readable by default and piped output defaults to YAML. Put `--compact` before a timeline command to emit its reduced JSON array. `--time relative|absolute|iso` controls human-readable timestamps. `--output` writes full tweet data independently of the stdout format. `--input` works offline and reads JSON exported by the Python or Rust CLI.
+Timeline and search results print a continuation when one is available. Structured output supplies it as `pagination.nextCursor`. Pass it to the same query with `--cursor`. Cursors depend on the selected endpoint and credential mode. To continue the replies shown by `show`, use the `tweet` command printed with the cursor.
+
+`--json` and `--yaml` take precedence over `OUTPUT=json|yaml|rich|auto`. Terminal output is human-readable by default and piped output defaults to YAML. Put `--compact` before a timeline command to emit its reduced JSON array. `--time relative|absolute|iso` controls human-readable timestamps. Use `--full-text` to keep all paragraphs in human-readable lists. Counts that the source omits are left out of the human-readable display. `--output` writes full tweet data independently of the stdout format.
+
+`feed --input exported.json` reads an archive offline. `--max` limits the output and the cached list after filtering. `show N` opens the corresponding archive post from that list. The cache retains the imported post details on disk for offline reading and uses the regular one-hour lookup expiry.
 
 ### Interactive timeline
 

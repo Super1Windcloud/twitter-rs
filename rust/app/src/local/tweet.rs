@@ -8,6 +8,18 @@ use super::{
     FilterConfig, FilterMode, Weights, format_iso8601, format_local_time, number_text, time, truthy,
 };
 
+pub(crate) const MISSING_METRICS: &str = "_missingMetrics";
+
+pub(crate) fn record_missing_metrics(tweet: &mut Value, presence: [(&str, bool); 6]) {
+    let missing: Vec<_> = presence
+        .into_iter()
+        .filter_map(|(key, present)| (!present).then_some(key))
+        .collect();
+    if !missing.is_empty() {
+        tweet[MISSING_METRICS] = json!(missing);
+    }
+}
+
 pub(crate) fn normalize_tweet_id(value: &str) -> Result<String, String> {
     let raw = value.trim();
     if raw.is_empty() {
@@ -190,6 +202,18 @@ fn twt_from_export(tweet: &Value) -> Result<Value, String> {
         "isPromoted": truthy(&tweet["isPromoted"]),
         "possiblySensitive": truthy(&tweet["possiblySensitive"]),
     });
+    record_missing_metrics(
+        &mut result,
+        [
+            "likes",
+            "retweets",
+            "replies",
+            "quotes",
+            "views",
+            "bookmarks",
+        ]
+        .map(|key| (key, integer(&metrics[key]).is_some())),
+    );
     for key in [
         "conversationId",
         "inReplyToStatusId",
