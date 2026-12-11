@@ -6,9 +6,13 @@ const retryAlarm = 'tweetctl-connect';
 let connection = null;
 
 // This function runs in the authorized tab and cannot access the extension's scope.
-function readPosts(origin, path, seenIds, advance) {
+function readPosts(origin, path, seenIds, movement) {
   if (location.origin !== origin || location.pathname + location.search !== path) {
     return null;
+  }
+  if (movement === 'top' && window.scrollY > 0) {
+    window.scrollTo({top: 0, behavior: 'instant'});
+    return [];
   }
   const timeline = document.querySelector('main [data-testid="primaryColumn"]');
   const seen = new Set(seenIds);
@@ -203,17 +207,17 @@ function readPosts(origin, path, seenIds, advance) {
       break;
     }
   }
-  if (advance && posts.length === 0) {
+  if (movement === 'next' && posts.length === 0) {
     window.scrollBy({top: Math.max(1, Math.floor(window.innerHeight * 0.7)), behavior: 'instant'});
   }
   return posts;
 }
 
-async function readPage(session, advance = false) {
+async function readPage(session, movement, seenIds = session.seenIds) {
   const [page] = await extension.scripting.executeScript({
     target: {tabId: session.tabId},
     func: readPosts,
-    args: [session.url.origin, session.url.pathname + session.url.search, session.seenIds, advance],
+    args: [session.url.origin, session.url.pathname + session.url.search, seenIds, movement],
   });
   if (!Array.isArray(page?.result)) {
     throw new Error('The X tab changed. Return to the timeline to reconnect.');
@@ -221,9 +225,9 @@ async function readPage(session, advance = false) {
   return page.result;
 }
 
-async function readInitialPage(session) {
+async function readInitialPage(session, movement = null) {
   for (let attempt = 0; attempt < 5 && connection === session; attempt++) {
-    const posts = await readPage(session);
+    const posts = await readPage(session, movement, []);
     if (posts.length || attempt === 4) {
       return posts;
     }
@@ -232,13 +236,35 @@ async function readInitialPage(session) {
   return [];
 }
 
+async function reloadTab(session) {
+  const {tabId} = session;
+  let onUpdated;
+  let timeout;
+  const loaded = new Promise((resolve, reject) => {
+    onUpdated = (updatedId, change) => {
+      if (updatedId === tabId && change.status === 'complete') {
+        resolve();
+      }
+    };
+    extension.tabs.onUpdated.addListener(onUpdated);
+    timeout = setTimeout(() => reject(new Error('The X tab took too long to reload.')), 20_000);
+  });
+  try {
+    await Promise.all([loaded, extension.tabs.reload(tabId)]);
+  } finally {
+    clearTimeout(timeout);
+    extension.tabs.onUpdated.removeListener(onUpdated);
+  }
+}
+
 async function loadNextPage(session) {
   // Read newly mounted posts before each small scroll so virtualized cards are not skipped.
   for (let attempt = 0; attempt <= 14; attempt++) {
     if (connection !== session) {
       return [];
     }
-    const posts = await readPage(session, attempt > 0 && attempt <= 10);
+    const movement = attempt > 0 && attempt <= 10 ? 'next' : null;
+    const posts = await readPage(session, movement);
     if (posts.length || attempt === 14) {
       return posts;
     }
@@ -327,6 +353,18 @@ async function connectTab(tab, manual = false) {
           await badge(tabId, 'OK', 'Connected. Scroll in Tweetctl to load more posts.');
         } else if (message.next && attached) {
           sendPage(session, await loadNextPage(session));
+        } else if (message.refresh && attached) {
+          session.refreshing = true;
+          try {
+            await reloadTab(session);
+            const posts = await readInitialPage(session, 'top');
+            if (posts.length) {
+              session.seenIds = [];
+            }
+            sendPage(session, posts);
+          } finally {
+            session.refreshing = false;
+          }
         } else {
           throw new Error(message.error ?? 'Tweetctl rejected the browser connection.');
         }
@@ -399,6 +437,9 @@ extension.tabs.onRemoved.addListener((tabId) => {
   }
 });
 extension.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (connection?.tabId === tabId && connection.refreshing) {
+    return;
+  }
   if (connection?.tabId === tabId && (change.status === 'loading' || change.url)) {
     disconnect(connection);
     void badge(tabId, '', actionTitle);

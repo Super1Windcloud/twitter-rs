@@ -178,13 +178,21 @@ impl PostRows<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TimelineSource {
+    Offline,
+    Online,
+    Browser,
+}
+
 pub(super) fn render(
     frame: &mut Frame<'_>,
     title: &str,
     state: &mut State,
-    online: bool,
+    source: TimelineSource,
     login_url: Option<&str>,
 ) -> Rendered {
+    let online = source == TimelineSource::Online;
     let [header, content, editor, footer] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
@@ -364,7 +372,7 @@ pub(super) fn render(
         frame,
         footer.inner(margin),
         state,
-        online,
+        source,
         login_url,
         &mut rendered,
     );
@@ -413,7 +421,7 @@ fn render_footer(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &State,
-    online: bool,
+    source: TimelineSource,
     login_url: Option<&str>,
     rendered: &mut Rendered,
 ) {
@@ -439,7 +447,7 @@ fn render_footer(
             "v Play/stop video   Click video to play   Ctrl+Y Copy",
             muted,
         )
-    } else if online && state.next.is_none() {
+    } else if source == TimelineSource::Online && state.next.is_none() {
         Span::styled("End of timeline", muted)
     } else {
         Span::styled("Drag to select text   Ctrl+Y Copy", muted)
@@ -464,11 +472,13 @@ fn render_footer(
         ));
         lines.push(buttons);
         &[]
-    } else if online {
+    } else if source == TimelineSource::Online {
         &[
             "↑↓ Scroll   Click/Tab Select   f Like   b Bookmark   c Reply   q Quit",
             "Shift+Tab Previous   F Unlike   B Unbookmark   r Refresh   l Web login",
         ]
+    } else if source == TimelineSource::Browser {
+        &["r Refresh   ↑↓ Scroll   PgUp/PgDn Page   q Quit"]
     } else {
         &["↑↓ Scroll   PgUp/PgDn Page   q Quit"]
     };
@@ -646,7 +656,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, style::Color};
     use serde_json::json;
 
-    use super::{Click, ImageKind, Rect, Rendered, State, TimeStyle, render};
+    use super::{Click, ImageKind, Rect, Rendered, State, TimeStyle, TimelineSource, render};
     use crate::browser::state::{Action, Load};
 
     #[test]
@@ -665,7 +675,15 @@ mod tests {
         ]);
         let mut rendered = Rendered::default();
         terminal
-            .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
+            .draw(|frame| {
+                rendered = render(
+                    frame,
+                    "Browser timeline",
+                    &mut state,
+                    TimelineSource::Browser,
+                    None,
+                )
+            })
             .unwrap();
         let content = terminal.backend().to_string();
         assert_eq!(rendered.images[0].poster.as_deref(), Some(avatar));
@@ -682,7 +700,13 @@ mod tests {
         let mut narrow = Terminal::new(TestBackend::new(20, 24)).unwrap();
         narrow
             .draw(|frame| {
-                render(frame, "Browser timeline", &mut state, false, None);
+                render(
+                    frame,
+                    "Browser timeline",
+                    &mut state,
+                    TimelineSource::Browser,
+                    None,
+                );
             })
             .unwrap();
         let narrow_content = narrow.backend().to_string();
@@ -705,7 +729,9 @@ mod tests {
         ], None)));
         let mut rendered = Rendered::default();
         terminal
-            .draw(|frame| rendered = render(frame, "Timeline", &mut state, false, None))
+            .draw(|frame| {
+                rendered = render(frame, "Timeline", &mut state, TimelineSource::Offline, None)
+            })
             .unwrap();
         assert_eq!(rendered.images.len(), 1);
         assert_eq!(rendered.images[0].post, 0);
@@ -721,7 +747,9 @@ mod tests {
 
         state.act(Action::ToggleImages, rendered.viewport, false);
         terminal
-            .draw(|frame| rendered = render(frame, "Timeline", &mut state, false, None))
+            .draw(|frame| {
+                rendered = render(frame, "Timeline", &mut state, TimelineSource::Offline, None)
+            })
             .unwrap();
         assert!(rendered.upcoming_images.is_empty());
     }
@@ -738,7 +766,9 @@ mod tests {
         let draw = |terminal: &mut Terminal<TestBackend>, state: &mut State| {
             let mut rendered = Rendered::default();
             terminal
-                .draw(|frame| rendered = render(frame, "Timeline", state, true, None))
+                .draw(|frame| {
+                    rendered = render(frame, "Timeline", state, TimelineSource::Online, None)
+                })
                 .unwrap();
             rendered
         };
@@ -789,7 +819,15 @@ mod tests {
         })], None)));
         let mut rendered = Rendered::default();
         terminal
-            .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
+            .draw(|frame| {
+                rendered = render(
+                    frame,
+                    "Browser timeline",
+                    &mut state,
+                    TimelineSource::Browser,
+                    None,
+                )
+            })
             .unwrap();
         let [image] = rendered.images.as_slice() else {
             panic!("Expected a visible image preview");
@@ -800,7 +838,15 @@ mod tests {
         assert_eq!(rendered.target(2, 4), Some(Click::Video(0)));
         state.act(Action::Down(4), rendered.viewport, false);
         terminal
-            .draw(|frame| rendered = render(frame, "Browser timeline", &mut state, false, None))
+            .draw(|frame| {
+                rendered = render(
+                    frame,
+                    "Browser timeline",
+                    &mut state,
+                    TimelineSource::Browser,
+                    None,
+                )
+            })
             .unwrap();
         let [image] = rendered.images.as_slice() else {
             panic!("Expected the scrolled image preview");
@@ -822,13 +868,13 @@ mod tests {
         let mut rendered = Rendered::default();
         terminal
             .draw(|frame| {
-                rendered = render(frame, "For You", &mut state, true, None);
+                rendered = render(frame, "For You", &mut state, TimelineSource::Online, None);
             })
             .unwrap();
         state.act(Action::NextPost, rendered.viewport, true);
         terminal
             .draw(|frame| {
-                render(frame, "For You", &mut state, true, None);
+                render(frame, "For You", &mut state, TimelineSource::Online, None);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
@@ -844,7 +890,7 @@ mod tests {
         state.draft.as_mut().unwrap().text = "你好".into();
         terminal
             .draw(|frame| {
-                rendered = render(frame, "For You", &mut state, true, None);
+                rendered = render(frame, "For You", &mut state, TimelineSource::Online, None);
             })
             .unwrap();
         let content = terminal.backend().to_string();
@@ -873,7 +919,7 @@ mod tests {
         let mut rendered = Rendered::default();
         terminal
             .draw(|frame| {
-                rendered = render(frame, "For You", &mut state, true, None);
+                rendered = render(frame, "For You", &mut state, TimelineSource::Online, None);
             })
             .unwrap();
         assert_eq!(
@@ -894,7 +940,7 @@ mod tests {
         terminal.backend_mut().resize(24, 10);
         terminal
             .draw(|frame| {
-                rendered = render(frame, "For You", &mut state, true, None);
+                rendered = render(frame, "For You", &mut state, TimelineSource::Online, None);
             })
             .unwrap();
         assert_eq!(

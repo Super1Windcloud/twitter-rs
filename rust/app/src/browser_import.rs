@@ -36,7 +36,6 @@ const MAX_POSTS: usize = 50;
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(25);
-const NEXT_PAGE: u8 = 1;
 const WAITING: &str = "Start `tweetctl feed --from-browser --interactive` before sending posts.";
 const INVALID_SNAPSHOT: &str = "The browser sent an invalid or oversized snapshot.";
 
@@ -160,12 +159,20 @@ impl Drop for Lease {
 
 pub(crate) struct Inbox {
     result: Receiver<Result<Update>>,
-    next: SyncSender<()>,
+    commands: SyncSender<Command>,
     _lease: Lease,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Command {
+    Next = 1,
+    Refresh = 2,
 }
 
 pub(crate) enum Update {
     Posts(Vec<Value>),
+    Refreshed(Vec<Value>),
     Disconnected,
 }
 
@@ -211,7 +218,8 @@ impl Inbox {
         write_owner_only(&lease.descriptor, &descriptor).map_err(local_error)?;
 
         let (sender, result) = mpsc::channel();
-        let (next, requests) = mpsc::sync_channel(1);
+        // A refresh can queue behind a page that the worker has yet to receive.
+        let (commands, requests) = mpsc::sync_channel(2);
         thread::Builder::new()
             .name("tweetctl-browser-import".into())
             .spawn(move || {
@@ -228,7 +236,7 @@ impl Inbox {
             .map_err(local_error)?;
         Ok(Self {
             result,
-            next,
+            commands,
             _lease: lease,
         })
     }
@@ -241,9 +249,9 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn request_next(&self) -> Result<()> {
-        self.next
-            .try_send(())
+    pub(crate) fn request(&self, command: Command) -> Result<()> {
+        self.commands
+            .try_send(command)
             .map_err(|_| Error::api("Browser import is unavailable."))
     }
 }
@@ -258,7 +266,7 @@ fn receive(
     listener: TcpListener,
     request: &Request,
     limit: usize,
-    requests: Receiver<()>,
+    requests: Receiver<Command>,
     updates: &mpsc::Sender<Result<Update>>,
 ) -> Result<()> {
     loop {
@@ -307,30 +315,38 @@ fn serve_pages(
     mut stream: TcpStream,
     posts: Vec<Value>,
     limit: usize,
-    requests: &Receiver<()>,
+    requests: &Receiver<Command>,
     updates: &mpsc::Sender<Result<Update>>,
 ) {
     let mut remaining = posts.into_iter();
+    let mut update = Update::Posts(remaining.by_ref().take(limit).collect());
     loop {
-        if updates
-            .send(Ok(Update::Posts(remaining.by_ref().take(limit).collect())))
-            .is_err()
-        {
+        if updates.send(Ok(update)).is_err() {
             return;
         }
-        loop {
+        let command = loop {
             match requests.recv_timeout(Duration::from_millis(80)) {
-                Ok(()) => break,
+                Ok(command) => break command,
                 Err(RecvTimeoutError::Timeout) if connection_open(&stream) => {}
                 _ => return,
             }
-        }
-        if remaining.len() == 0 {
-            let Some(posts) = fetch_next(&mut stream) else {
+        };
+        if command == Command::Refresh || remaining.len() == 0 {
+            let Some(posts) = fetch_page(&mut stream, command) else {
                 return;
             };
-            remaining = posts.into_iter();
+            if command == Command::Next || !posts.is_empty() {
+                remaining = posts.into_iter();
+            } else {
+                update = Update::Refreshed(posts);
+                continue;
+            }
         }
+        let posts = remaining.by_ref().take(limit).collect();
+        update = match command {
+            Command::Next => Update::Posts(posts),
+            Command::Refresh => Update::Refreshed(posts),
+        };
     }
 }
 
@@ -347,9 +363,9 @@ fn connection_open(stream: &TcpStream) -> bool {
         })
 }
 
-fn fetch_next(stream: &mut TcpStream) -> Option<Vec<Value>> {
+fn fetch_page(stream: &mut TcpStream, command: Command) -> Option<Vec<Value>> {
     stream.set_read_timeout(Some(PAGE_TIMEOUT)).ok()?;
-    stream.write_all(&[NEXT_PAGE]).ok()?;
+    stream.write_all(&[command as u8]).ok()?;
     parse_posts(&read_frame(stream).ok()?)
 }
 
@@ -512,15 +528,19 @@ fn connect(
 
 fn relay(stream: &mut TcpStream, input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
     stream.set_read_timeout(None)?;
-    let mut command = [0];
-    while stream.read(&mut command)? != 0 {
-        if command != [NEXT_PAGE] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Invalid browser command",
-            ));
-        }
-        write_frame(output, br#"{"next":true}"#)?;
+    let mut code = [0];
+    while stream.read(&mut code)? != 0 {
+        let message = match code[0] {
+            code if code == Command::Next as u8 => br#"{"next":true}"#.as_slice(),
+            code if code == Command::Refresh as u8 => br#"{"refresh":true}"#.as_slice(),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid browser command",
+                ));
+            }
+        };
+        write_frame(output, message)?;
         write_frame(stream, &read_frame(input)?)?;
     }
     Ok(())
@@ -556,13 +576,35 @@ fn local_error(error: io::Error) -> Error {
 mod tests {
     use std::{
         fs,
-        io::{self, Read as _},
+        io::{self, Read as _, Write as _},
+        net::TcpListener,
         time::Duration,
     };
 
     use super::{
-        Inbox, NEXT_PAGE, REQUEST_FILE, Update, WAITING, connect, json, read_frame, write_frame,
+        Command, Inbox, REQUEST_FILE, Update, WAITING, connect, json, read_frame, relay,
+        write_frame,
     };
+
+    #[test]
+    fn native_relay_forwards_refresh_and_its_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut inbox = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut host, _) = listener.accept().unwrap();
+        let snapshot = br#"{"posts":[{"id":"42","handle":"demo","text":"refreshed"}]}"#;
+        let mut input = Vec::new();
+        write_frame(&mut input, snapshot).unwrap();
+        inbox.write_all(&[Command::Refresh as u8]).unwrap();
+        inbox.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let mut output = Vec::new();
+        relay(&mut host, &mut input.as_slice(), &mut output).unwrap();
+        assert_eq!(
+            read_frame(&mut output.as_slice()).unwrap(),
+            br#"{"refresh":true}"#
+        );
+        assert_eq!(read_frame(&mut inbox).unwrap(), snapshot);
+    }
 
     #[test]
     fn loads_multiple_batches_on_one_browser_connection() {
@@ -616,7 +658,7 @@ mod tests {
             })]
         );
 
-        inbox.request_next().unwrap();
+        inbox.request(Command::Next).unwrap();
         let Update::Posts(posts) = update() else {
             panic!("Expected the buffered post without scrolling the X tab");
         };
@@ -635,10 +677,10 @@ mod tests {
             br#"{"posts":[]}"#.as_slice(),
             r#"{"posts":[{"id":"44","handle":"demo","text":"third post","likes":{"display":"1.2万"}}]}"#.as_bytes(),
         ] {
-            inbox.request_next().unwrap();
+            inbox.request(Command::Next).unwrap();
             let mut command = [0];
             browser.read_exact(&mut command).unwrap();
-            assert_eq!(command, [NEXT_PAGE]);
+            assert_eq!(command, [Command::Next as u8]);
             write_frame(&mut browser, payload).unwrap();
             let Update::Posts(posts) = update() else {
                 panic!("Expected a response on the same browser connection");
@@ -652,8 +694,34 @@ mod tests {
         }
         drop(browser);
         assert!(matches!(update(), Update::Disconnected));
-        let reconnected = connect(&mut snapshot.as_slice(), &mut io::sink(), root.path()).unwrap();
+        let mut reconnected =
+            connect(&mut snapshot.as_slice(), &mut io::sink(), root.path()).unwrap();
         assert!(matches!(update(), Update::Posts(_)));
+
+        // Refresh bypasses the buffered page. An empty response leaves it available for retry.
+        for (payload, expected_id) in [
+            (
+                br#"{"posts":[{"id":"45","handle":"demo","text":"newest"},{"id":"46","handle":"demo","text":"next"}]}"#.as_slice(),
+                Some("45"),
+            ),
+            (br#"{"posts":[]}"#.as_slice(), None),
+        ] {
+            inbox.request(Command::Refresh).unwrap();
+            let mut command = [0];
+            reconnected.read_exact(&mut command).unwrap();
+            assert_eq!(command, [Command::Refresh as u8]);
+            write_frame(&mut reconnected, payload).unwrap();
+            let Update::Refreshed(posts) = update() else {
+                panic!("Expected a refresh response");
+            };
+            assert_eq!(posts.first().and_then(|post| post["id"].as_str()), expected_id);
+        }
+        inbox.request(Command::Next).unwrap();
+        let Update::Posts(posts) = update() else {
+            panic!("Expected the next post from the refreshed snapshot");
+        };
+        assert_eq!(posts[0]["id"], "46");
+
         drop(reconnected);
         drop(inbox);
         assert!(!root.path().join(REQUEST_FILE).exists());

@@ -24,7 +24,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::Value;
 
 use crate::{
-    browser_import::{Inbox, Update},
+    browser_import::{Command as BrowserCommand, Inbox, Update},
     client::{self, Reaction},
     error::{Error, Result},
     feed::{Loader, Options, Response, Settings},
@@ -37,7 +37,7 @@ use self::{
     selection::{TextSelection, copy_to_clipboard},
     state::{Action, Load, State},
     video::Playback,
-    view::{Click, Rendered, Viewport},
+    view::{Click, Rendered, TimelineSource, Viewport},
 };
 
 const VIDEO_LOADING: &str = "Loading video preview…";
@@ -71,6 +71,7 @@ enum BrowserPaging {
     AwaitingTab,
     Ready,
     Loading,
+    Refreshing,
     RetryAtBottom,
 }
 
@@ -79,7 +80,7 @@ impl BrowserPaging {
         match self {
             Self::Ready => state.at_bottom(viewport) || (moved_down && state.near_bottom(viewport)),
             Self::RetryAtBottom => state.at_bottom(viewport),
-            Self::AwaitingTab | Self::Loading => false,
+            Self::AwaitingTab | Self::Loading | Self::Refreshing => false,
         }
     }
 }
@@ -153,13 +154,27 @@ fn run(
             match update {
                 Ok(Update::Posts(posts)) => {
                     let added = state.append_browser_posts(posts);
-                    if added == 0 && browser_paging == BrowserPaging::Loading {
+                    // A page that was already in flight must not clear the refresh status.
+                    if browser_paging != BrowserPaging::Refreshing {
+                        if added == 0 && browser_paging == BrowserPaging::Loading {
+                            state.message = Some(
+                                "No new browser posts yet. Scroll to the bottom to retry.".into(),
+                            );
+                            browser_paging = BrowserPaging::RetryAtBottom;
+                        } else {
+                            state.message = None;
+                            browser_paging = BrowserPaging::Ready;
+                        }
+                    }
+                }
+                Ok(Update::Refreshed(posts)) => {
+                    browser_paging = BrowserPaging::Ready;
+                    if posts.is_empty() {
                         state.message =
-                            Some("No new browser posts yet. Scroll to the bottom to retry.".into());
-                        browser_paging = BrowserPaging::RetryAtBottom;
+                            Some("No posts found after refresh. Press r to retry.".into());
                     } else {
-                        state.message = None;
-                        browser_paging = BrowserPaging::Ready;
+                        state.complete(Load::Initial(None), Ok((posts, None)));
+                        state.message = Some("Browser timeline refreshed.".into());
                     }
                 }
                 Ok(Update::Disconnected) => {
@@ -272,7 +287,14 @@ fn run(
             terminal
                 .draw(|frame| {
                     let login_url = login.as_ref().map(|session| session.url.as_str());
-                    rendered = view::render(frame, title, &mut state, loader.is_some(), login_url);
+                    let source = if loader.is_some() {
+                        TimelineSource::Online
+                    } else if inbox.is_some() {
+                        TimelineSource::Browser
+                    } else {
+                        TimelineSource::Offline
+                    };
+                    rendered = view::render(frame, title, &mut state, source, login_url);
                     if let Some(active) = &playback
                         && (state.draft.is_some()
                             || login.is_some()
@@ -392,19 +414,19 @@ fn run(
             action(input, viewport.height)
         };
         if let Some(action) = action {
-            match action {
-                Action::Quit if state.writing.is_none() => return Ok(()),
-                Action::WebLogin if online.is_some() && state.writing.is_none() => {
+            match (action, &inbox) {
+                (Action::Quit, _) if state.writing.is_none() => return Ok(()),
+                (Action::WebLogin, _) if online.is_some() && state.writing.is_none() => {
                     if let Err(error) = open_login(&mut login) {
                         state.message = Some(error.message);
                     }
                 }
-                Action::React(reaction) if login.is_none() && viewport.height > 0 => {
+                (Action::React(reaction), _) if login.is_none() && viewport.height > 0 => {
                     if let Some(loader) = &loader {
                         state.react(loader, reaction);
                     }
                 }
-                Action::Reply
+                (Action::Reply, _)
                     if loader.is_some()
                         && login.is_none()
                         && viewport.height > 0
@@ -412,6 +434,20 @@ fn run(
                 {
                     state.open_reply()
                 }
+                (Action::Refresh, Some(inbox)) => match browser_paging {
+                    BrowserPaging::AwaitingTab => {
+                        state.message =
+                            Some("Waiting for Tweetctl to connect from an X tab…".into());
+                    }
+                    BrowserPaging::Refreshing => {}
+                    _ => match inbox.request(BrowserCommand::Refresh) {
+                        Ok(()) => {
+                            browser_paging = BrowserPaging::Refreshing;
+                            state.message = Some("Refreshing posts from your X tab…".into());
+                        }
+                        Err(error) => state.message = Some(error.message),
+                    },
+                },
                 _ => {
                     let previous_top = state.top;
                     let next = state.act(action, viewport, loader.is_some());
@@ -422,7 +458,7 @@ fn run(
                         && matches!(action, Action::Down(_) | Action::Bottom)
                         && browser_paging.should_request(&state, viewport, state.top > previous_top)
                     {
-                        match inbox.request_next() {
+                        match inbox.request(BrowserCommand::Next) {
                             Ok(()) => {
                                 browser_paging = BrowserPaging::Loading;
                                 state.message = Some("Loading more posts from your X tab…".into());
@@ -600,8 +636,8 @@ mod tests {
 
     use super::{
         Action, BrowserPaging, Click, Event, KeyCode, KeyModifiers, Load, Loader, MouseButton,
-        MouseEventKind, Rendered, State, TextSelection, TimeStyle, Viewport, action, edit_reply,
-        mouse_click, view,
+        MouseEventKind, Rendered, State, TextSelection, TimeStyle, TimelineSource, Viewport,
+        action, edit_reply, mouse_click, view,
     };
     use crate::feed::{Interaction, Request};
 
@@ -649,7 +685,9 @@ mod tests {
         let mut redraw = |state: &mut State| {
             let mut rendered = Rendered::default();
             terminal
-                .draw(|frame| rendered = view::render(frame, "Timeline", state, false, None))
+                .draw(|frame| {
+                    rendered = view::render(frame, "Timeline", state, TimelineSource::Offline, None)
+                })
                 .unwrap();
             rendered
         };
@@ -705,7 +743,13 @@ mod tests {
             let mut selected = None;
             terminal
                 .draw(|frame| {
-                    rendered = view::render(frame, "Offline timeline", &mut state, false, None);
+                    rendered = view::render(
+                        frame,
+                        "Offline timeline",
+                        &mut state,
+                        TimelineSource::Offline,
+                        None,
+                    );
                     selected = selection.paint(frame.buffer_mut(), &rendered);
                 })
                 .unwrap();
@@ -801,7 +845,7 @@ mod tests {
         let mut rendered = Rendered::default();
         terminal
             .draw(|frame| {
-                rendered = view::render(frame, "Home", &mut state, true, None);
+                rendered = view::render(frame, "Home", &mut state, TimelineSource::Online, None);
             })
             .unwrap();
         let mouse = |kind, column| {
